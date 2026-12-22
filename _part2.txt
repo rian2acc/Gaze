@@ -1,0 +1,411 @@
+    <section id="screen-live" class="screen full immersive">
+      <canvas id="heat-canvas" class="live-canvas"></canvas>
+      <canvas id="trail-canvas" class="live-canvas"></canvas>
+      <div id="zone-grid" class="zone-grid hidden"></div>
+      <div id="gaze-dot" class="gaze-dot"></div>
+      <div class="imm-top">
+        <button id="live-exit" class="text-btn">Beenden</button>
+        <div class="imm-title" id="live-title">Live</div>
+        <button class="text-btn debug-toggle" aria-pressed="false">Debug</button>
+      </div>
+      <div id="live-hint" class="live-hint hidden"></div>
+      <div class="live-toolbar">
+        <button id="btn-mode" class="pill-btn">Zone</button>
+        <button id="btn-trail" class="pill-btn" aria-pressed="true">Spur</button>
+        <button id="btn-heat" class="pill-btn" aria-pressed="false">Heatmap</button>
+        <button id="btn-save-heat" class="pill-btn">Speichern</button>
+        <button id="btn-live-recalib" class="pill-btn">Kalibrieren</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- hidden full-res detector video (kept tiny and visible to iOS) -->
+  <video id="video-detector" class="detector" autoplay playsinline muted></video>
+
+  <div id="debug-panel" class="debug-panel hidden" role="dialog" aria-label="Debug">
+    <div class="debug-head"><span>Debug</span><button id="debug-close" class="text-btn">Schließen</button></div>
+    <canvas id="dbg-iris" width="160" height="120"></canvas>
+    <pre id="debug-content">–</pre>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+</div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+const nextFrame = () => new Promise(r => requestAnimationFrame(r));
+const orientation = () => (window.innerWidth > window.innerHeight ? 'landscape' : 'portrait');
+
+const previewVideo = $('video-preview');
+const detectorVideo = $('video-detector');
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+/* ------------------------------------------------------------------ */
+let stream = null;
+let cameraActive = false;
+let camError = null;
+let camSettings = {};
+
+let faceLandmarker = null;
+let modelReady = false;
+let modelLoading = false;
+let modelError = null;
+let delegateUsed = null;
+let detectErrors = 0;
+let cpuFallbackTried = false;
+
+let state = 'intro';
+let running = false;
+let lastDetectAt = 0;
+let lastTs = 0;
+let detSeq = 0;
+let lastDet = { valid: false, reason: 'none', seq: 0 };
+let faceSeenAt = 0;
+let fps = 0, fpsCount = 0, fpsT0 = performance.now();
+let lastUiAt = 0, lumAt = 0, lum = null;
+let lastError = null;
+
+let debugOn = false;
+let flowToken = 0;
+let flowOrient = 'portrait';
+let model = null;
+let calibSize = null;
+let lastTest = null;
+
+const CALIB_POINTS = [
+  { x: 0.12, y: 0.16 }, { x: 0.50, y: 0.16 }, { x: 0.88, y: 0.16 },
+  { x: 0.12, y: 0.50 }, { x: 0.50, y: 0.50 }, { x: 0.88, y: 0.50 },
+  { x: 0.12, y: 0.84 }, { x: 0.50, y: 0.84 }, { x: 0.88, y: 0.84 }
+];
+const TEST_POINTS = [
+  { x: 0.20, y: 0.20 }, { x: 0.80, y: 0.20 }, { x: 0.50, y: 0.50 },
+  { x: 0.20, y: 0.80 }, { x: 0.80, y: 0.80 }
+];
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+function setStatus() {
+  let text, cls;
+  if (modelError) { text = 'Modell-Fehler'; cls = 'bad'; }
+  else if (camError) { text = 'Kamera-Fehler'; cls = 'bad'; }
+  else if (!cameraActive) { text = 'Kamera aus'; cls = ''; }
+  else if (!modelReady) { text = 'Modell lädt'; cls = 'wait'; }
+  else if (lastDet.seq > 0) { text = 'Bereit'; cls = 'ok'; }
+  else { text = 'Startet…'; cls = 'wait'; }
+  $('status-text').textContent = text;
+  $('status-dot').className = 'status-dot ' + cls;
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
+}
+
+function showCamError(msg) {
+  const e = $('cam-error');
+  if (!msg) { e.textContent = ''; e.classList.add('hidden'); return; }
+  e.textContent = msg;
+  e.classList.remove('hidden');
+}
+
+function showScreen(name) {
+  state = name;
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  const el = $('screen-' + name);
+  if (el) el.classList.add('active');
+  document.body.classList.toggle('immersive', name === 'calib' || name === 'test' || name === 'live');
+  updateCalibButton();
+  setStatus();
+}
+
+/* ------------------------------------------------------------------ */
+/* One-Euro filter                                                     */
+/* ------------------------------------------------------------------ */
+class LowPass {
+  constructor() { this.y = null; }
+  filter(x, a) { if (this.y === null) this.y = x; else this.y = a * x + (1 - a) * this.y; return this.y; }
+  reset() { this.y = null; }
+}
+class OneEuro {
+  constructor(minCutoff, beta, dCutoff) {
+    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+    this.xf = new LowPass(); this.dxf = new LowPass();
+    this.lastT = null; this.lastX = null;
+  }
+  alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
+  filter(x, t) {
+    if (this.lastT === null) { this.lastT = t; this.lastX = x; this.xf.y = x; this.dxf.y = 0; return x; }
+    const dt = Math.max((t - this.lastT) / 1000, 1e-3);
+    const dx = (x - this.lastX) / dt;
+    const edx = this.dxf.filter(dx, this.alpha(this.dCutoff, dt));
+    const cutoff = this.minCutoff + this.beta * Math.abs(edx);
+    const res = this.xf.filter(x, this.alpha(cutoff, dt));
+    this.lastT = t; this.lastX = x;
+    return res;
+  }
+  reset() { this.xf.reset(); this.dxf.reset(); this.lastT = null; this.lastX = null; }
+}
+// Tuned for gaze: calm at rest (~1.2 Hz), opens quickly for saccades via beta.
+const filterX = new OneEuro(1.2, 0.012, 1.0);
+const filterY = new OneEuro(1.2, 0.012, 1.0);
+
+/* ------------------------------------------------------------------ */
+/* Feature extraction                                                  */
+/* ------------------------------------------------------------------ */
+function extractFeatures(lm, mat, aspect) {
+  const P = (i) => ({ x: lm[i].x * aspect, y: lm[i].y });
+
+  function eye(oI, iI, tI, bI, irI) {
+    const o = P(oI), inn = P(iI), t = P(tI), b = P(bI), ir = P(irI);
+    let ux = inn.x - o.x, uy = inn.y - o.y;
+    const ew = Math.hypot(ux, uy) || 1e-6;
+    ux /= ew; uy /= ew;
+    if (ux < 0) { ux = -ux; uy = -uy; }       // axis points image-right for both eyes
+    let vx = -uy, vy = ux;
+    if (vy < 0) { vx = -vx; vy = -vy; }       // perpendicular points image-down for both eyes
+    const cx = (o.x + inn.x) / 2, cy = (o.y + inn.y) / 2;
+    const dx = ir.x - cx, dy = ir.y - cy;
+    return {
+      along: (dx * ux + dy * uy) / ew,        // iris offset along eye axis / eye width
+      perp: (dx * vx + dy * vy) / ew,         // iris offset across eye axis / eye width
+      open: Math.abs((b.x - t.x) * vx + (b.y - t.y) * vy) / ew
+    };
+  }
+
+  // Landmark indices per MediaPipe Face Mesh:
+  // eye A: outer 33, inner 133, upper lid 159, lower lid 145, iris 468
+  // eye B: outer 263, inner 362, upper lid 386, lower lid 374, iris 473
+  const A = eye(33, 133, 159, 145, 468);
+  const B = eye(263, 362, 386, 374, 473);
+
+  let pitch = 0, yaw = 0, roll = 0, ax = 0, ay = 0, tx = 0, ty = 0, tz = 0;
+  if (mat && mat.data && mat.data.length >= 16) {
+    const d = mat.data; // column-major 4x4
+    const R00 = d[0], R10 = d[1], R20 = d[2];
+    const R01 = d[4], R11 = d[5], R21 = d[6];
+    const R02 = d[8], R12 = d[9], R22 = d[10];
+    // R = Rz(roll) * Ry(yaw) * Rx(pitch)
+    pitch = Math.atan2(R21, R22);
+    yaw = Math.asin(clamp(-R20, -1, 1));
+    roll = Math.atan2(R10, R00);
+    tx = d[12]; ty = d[13]; tz = d[14];
+    const dist = Math.abs(tz) + 1e-6;
+    ax = tx / dist; ay = ty / dist;          // distance-invariant head offsets
+  }
+
+  const h = (A.along + B.along) / 2;
+  const v = (A.perp + B.perp) / 2;
+  const hd = A.along - B.along;
+  const open = (A.open + B.open) / 2;
+
+  const feats = [h, v, hd, pitch, yaw, roll, ay, ax, h * yaw, v * pitch, 1];
+  const raw = { h, v, hd, open, pitch, yaw, roll, ax, ay, tx, ty, tz, eyeA: A, eyeB: B };
+  return { feats, raw };
+}
+
+/* ------------------------------------------------------------------ */
+/* Detection                                                           */
+/* ------------------------------------------------------------------ */
+function detectOnce(now) {
+  if (!faceLandmarker || detectorVideo.readyState < 2) {
+    return { valid: false, reason: 'no_video', seq: ++detSeq };
+  }
+  let ts = now;
+  if (ts <= lastTs) ts = lastTs + 1;
+  lastTs = ts;
+
+  let r;
+  try {
+    r = faceLandmarker.detectForVideo(detectorVideo, ts);
+  } catch (e) {
+    detectErrors++;
+    lastError = 'MediaPipe: ' + ((e && e.message) || e);
+    if (detectErrors === 12) tryCpuFallback();
+    return { valid: false, reason: 'detect_error', seq: ++detSeq };
+  }
+  const seq = ++detSeq;
+
+  if (!r || !r.faceLandmarks || r.faceLandmarks.length === 0) return { valid: false, reason: 'no_face', seq };
+  if (r.faceLandmarks.length > 1) return { valid: false, reason: 'multiple', seq, count: r.faceLandmarks.length };
+
+  const lm = r.faceLandmarks[0];
+  if (!lm || lm.length < 478) return { valid: false, reason: 'no_iris', seq };
+  faceSeenAt = now;
+
+  let minX = 1, minY = 1, maxX = 0, maxY = 0;
+  for (let i = 0; i < lm.length; i++) {
+    const p = lm[i];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const faceFrac = maxX - minX;
+
+  let blink = false, blinkScore = 0, hasBs = false;
+  const bs = r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
+  if (bs) {
+    hasBs = true;
+    let bl = 0, br = 0;
+    for (let i = 0; i < bs.length; i++) {
+      const c = bs[i];
+      if (c.categoryName === 'eyeBlinkLeft') bl = c.score;
+      else if (c.categoryName === 'eyeBlinkRight') br = c.score;
+    }
+    blinkScore = Math.max(bl, br);
+    blink = blinkScore > 0.45;
+  }
+
+  const mat = r.facialTransformationMatrixes && r.facialTransformationMatrixes[0];
+  const aspect = (detectorVideo.videoWidth && detectorVideo.videoHeight)
+    ? detectorVideo.videoWidth / detectorVideo.videoHeight : 1;
+
+  let fx;
+  try {
+    fx = extractFeatures(lm, mat, aspect);
+  } catch (e) {
+    lastError = 'Feature: ' + ((e && e.message) || e);
+    return { valid: false, reason: 'feature_error', seq };
+  }
+  if (!hasBs && fx.raw.open < 0.12) blink = true;
+
+  const base = {
+    seq, landmarks: lm, box: { minX, minY, maxX, maxY }, faceFrac,
+    blink, blinkScore, raw: fx.raw, detectMs: Math.max(0, performance.now() - now)
+  };
+  if (blink) return Object.assign(base, { valid: false, reason: 'blink' });
+  return Object.assign(base, { valid: true, features: fx.feats });
+}
+
+async function tryCpuFallback() {
+  if (cpuFallbackTried || delegateUsed !== 'GPU') return;
+  cpuFallbackTried = true;
+  try {
+    const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    const lm = await FaceLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' },
+      runningMode: 'VIDEO', numFaces: 2,
+      outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true
+    });
+    faceLandmarker = lm;
+    delegateUsed = 'CPU';
+    detectErrors = 0;
+    lastError = null;
+  } catch (e) {
+    lastError = 'CPU-Fallback fehlgeschlagen: ' + ((e && e.message) || e);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Main loop                                                           */
+/* ------------------------------------------------------------------ */
+function startLoop() {
+  if (running) return;
+  running = true;
+  fpsT0 = performance.now();
+  fpsCount = 0;
+
+  const tick = (now) => {
+    if (!running) return;
+    try {
+      if (cameraActive && modelReady && faceLandmarker && detectorVideo.readyState >= 2) {
+        if (now - lastDetectAt >= 28) {
+          lastDetectAt = now;
+          const det = detectOnce(now);
+          lastDet = det;
+          fpsCount++;
+          const dt = now - fpsT0;
+          if (dt >= 500) { fps = Math.round(fpsCount * 1000 / dt); fpsCount = 0; fpsT0 = now; }
+          if (state === 'camera') {
+            updateCameraUI(det);
+            drawCameraOverlay(det);
+          } else if (state === 'live') {
+            handleLiveFrame(det, now);
+          }
+        }
+      }
+      if (now - lumAt > 500) { lumAt = now; lum = measureLum(); }
+      if (now - lastUiAt > 250) {
+        lastUiAt = now;
+        setStatus();
+        updateCalibButton();
+        if (debugOn) updateDebug();
+      }
+    } catch (e) {
+      lastError = 'Loop: ' + ((e && e.message) || e);
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+/* ------------------------------------------------------------------ */
+/* Camera UI                                                           */
+/* ------------------------------------------------------------------ */
+function measureLum() {
+  try {
+    if (!detectorVideo || detectorVideo.readyState < 2 || !detectorVideo.videoWidth) return lum;
+    if (!measureLum.c) {
+      measureLum.c = document.createElement('canvas');
+      measureLum.c.width = 48; measureLum.c.height = 36;
+      measureLum.ctx = measureLum.c.getContext('2d', { willReadFrequently: true });
+    }
+    const ctx = measureLum.ctx;
+    ctx.drawImage(detectorVideo, 0, 0, 48, 36);
+    const d = ctx.getImageData(0, 0, 48, 36).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    return sum / (d.length / 4);
+  } catch (e) { return lum; }
+}
+
+function cameraHintFor(det) {
+  if (modelError) return { t: 'Modell konnte nicht geladen werden', l: 'bad' };
+  if (camError) return { t: 'Kamera nicht verfügbar', l: 'bad' };
+  if (!cameraActive) return { t: 'Kamera startet…', l: '' };
+  if (!modelReady) return { t: 'Modell wird geladen…', l: '' };
+  if (!det || det.reason === 'none' || det.reason === 'no_video') return { t: 'Kamera startet…', l: '' };
+  if (det.reason === 'detect_error') return { t: 'Erkennungsfehler – Debug öffnen', l: 'bad' };
+  if (det.reason === 'feature_error' || det.reason === 'no_iris') return { t: 'Gesicht erkannt, Augen nicht lesbar', l: 'warn' };
+  if (det.reason === 'no_face') return { t: 'Kein Gesicht – bitte in die Kamera schauen', l: 'warn' };
+  if (det.reason === 'multiple') return { t: 'Mehrere Gesichter – bitte allein davor', l: 'warn' };
+  if (lum !== null && lum < 55) return { t: 'Mehr Licht', l: 'warn' };
+  if (lum !== null && lum > 215) return { t: 'Weniger Licht', l: 'warn' };
+  if (det.faceFrac && det.faceFrac < 0.15) return { t: 'Näher an die Kamera', l: 'warn' };
+  if (det.faceFrac && det.faceFrac > 0.62) return { t: 'Etwas weiter weg', l: 'warn' };
+  return { t: 'Bereit – schau in die Kamera', l: 'ok' };
+}
+
+function updateCameraUI(det) {
+  const h = cameraHintFor(det);
+  const el = $('cam-hint');
+  el.textContent = h.t;
+  el.className = 'hint-pill' + (h.l ? ' ' + h.l : '');
+}
+
+function drawDot(ctx, x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawBracketFrame(ctx, x, y, w, h, len) {
+  const r = Math.min(16, w / 4, h / 4);
+  ctx.beginPath();
+  ctx.moveTo(x, y + len); ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.lineTo(x + len, y);
+  ctx.moveTo(x + w - len, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r); ctx.lineTo(x + w, y + len);
+  ctx.moveTo(x + w, y + h - len); ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h); ctx.lineTo(x + w - len, y + h);

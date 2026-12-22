@@ -1,0 +1,527 @@
+);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+
+  if (!det || !det.box || det.reason === 'no_face' || det.reason === 'multiple' || det.reason === 'no_iris') return;
+  const vw = previewVideo.videoWidth, vh = previewVideo.videoHeight;
+  if (!vw || !vh) return;
+  const s = Math.max(cw / vw, ch / vh);
+  const dw = vw * s, dh = vh * s, ox = (cw - dw) / 2, oy = (ch - dh) / 2;
+  const mx = (nx) => cw - (ox + nx * dw); // preview is mirrored
+  const my = (ny) => oy + ny * dh;
+
+  const bw = det.box.maxX - det.box.minX, bh = det.box.maxY - det.box.minY;
+  const padX = bw * 0.12, padY = bh * 0.14;
+  const xa = mx(clamp(det.box.maxX + padX, 0, 1));
+  const xb = mx(clamp(det.box.minX - padX, 0, 1));
+  const ya = my(clamp(det.box.minY - padY, 0, 1));
+  const yb = my(clamp(det.box.maxY + padY, 0, 1));
+  const x = Math.min(xa, xb), y = ya, w = Math.abs(xb - xa), h = yb - ya;
+
+  const ok = det.valid || det.reason === 'blink';
+  ctx.strokeStyle = ok ? 'rgba(10,132,255,.95)' : 'rgba(255,255,255,.55)';
+  ctx.lineWidth = 2.5;
+  drawBracketFrame(ctx, x, y, w, h, 20);
+
+  if (debugOn && det.landmarks) {
+    const lm = det.landmarks;
+    for (const i of [468, 473]) drawDot(ctx, mx(lm[i].x), my(lm[i].y), 3.5, '#0A84FF');
+    for (const i of [33, 133, 263, 362]) drawDot(ctx, mx(lm[i].x), my(lm[i].y), 2, 'rgba(255,255,255,.85)');
+  }
+}
+
+function computeBlinkThreshold() {
+  if (blinkThresholdSamples.length < 20) return 0.45;
+  const med = median(blinkThresholdSamples);
+  const mad = median(blinkThresholdSamples.map(v => Math.abs(v - med)));
+  const std = Math.max(1.4826 * mad, 0.05);
+  return clamp(med + 3 * std, 0.30, 0.75);
+}
+
+/* ------------------------------------------------------------------ */
+/* Camera start (iOS-safe)                                             */
+/* ------------------------------------------------------------------ */
+async function playVideo(v) {
+  v.muted = true;
+  v.playsInline = true;
+  v.setAttribute('playsinline', '');
+  v.setAttribute('webkit-playsinline', '');
+  try { await v.play(); return !v.paused; } catch (e) { return false; }
+}
+
+let playRetries = 0;
+async function retryPlay() {
+  if (!stream) return;
+  const ok = await playVideo(previewVideo);
+  await playVideo(detectorVideo);
+  if (!ok && playRetries < 8) { playRetries++; setTimeout(retryPlay, 400); }
+}
+
+function cameraErrorMessage(e) {
+  const n = e && e.name;
+  if (n === 'NotAllowedError' || n === 'SecurityError') {
+    return 'Kamerazugriff verweigert. Erlaube die Kamera in Safari unter „Website-Einstellungen“ und lade die Seite neu.';
+  }
+  if (n === 'NotFoundError' || n === 'DevicesNotFoundError') return 'Keine Kamera gefunden.';
+  if (n === 'NotReadableError' || n === 'TrackStartError') return 'Die Kamera ist gerade belegt (anderes Programm oder Tab).';
+  if (n === 'OverconstrainedError') return 'Kamera passt nicht zu den Einstellungen.';
+  return 'Kamera konnte nicht gestartet werden: ' + ((e && e.message) || e);
+}
+
+async function startCamera() {
+  camError = null;
+  playRetries = 0;
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Dieser Browser erlaubt keinen Kamerazugriff.');
+    }
+    let s = null;
+    try {
+      s = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'user' }, width: { ideal: 1920, min: 1280 }, height: { ideal: 1080, min: 720 } }
+      });
+    } catch (e) {
+      if (e && (e.name === 'OverconstrainedError' || e.name === 'TypeError')) {
+        s = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      } else {
+        throw e;
+      }
+    }
+    stream = s;
+    const track = s.getVideoTracks()[0];
+    camSettings = (track && track.getSettings) ? track.getSettings() : {};
+    previewVideo.srcObject = s;
+    detectorVideo.srcObject = s;
+    previewVideo.muted = true; previewVideo.playsInline = true;
+    detectorVideo.muted = true; detectorVideo.playsInline = true;
+    const ok = await playVideo(previewVideo);
+    await playVideo(detectorVideo);
+    cameraActive = true;
+    if (!ok) retryPlay();
+    startLoop();
+  } catch (e) {
+    cameraActive = false;
+    stream = null;
+    camError = cameraErrorMessage(e);
+  }
+  setStatus();
+  return cameraActive;
+}
+
+/* ------------------------------------------------------------------ */
+/* Model load with GPU → CPU fallback                                  */
+/* ------------------------------------------------------------------ */
+async function loadModel() {
+  if (modelReady || modelLoading) return;
+  modelLoading = true;
+  modelError = null;
+  setStatus();
+  try {
+    const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    const make = (delegate) => FaceLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: MODEL_URL, delegate },
+      runningMode: 'VIDEO',
+      numFaces: 2,
+      outputFaceBlendshapes: true,
+      outputFacialTransformationMatrixes: true
+    });
+    let lm = null;
+    try {
+      lm = await make('GPU');
+      delegateUsed = 'GPU';
+    } catch (eGpu) {
+      lastError = 'GPU-Delegate: ' + ((eGpu && eGpu.message) || eGpu);
+      lm = await make('CPU');
+      delegateUsed = 'CPU';
+    }
+    faceLandmarker = lm;
+    modelReady = true;
+  } catch (e) {
+    modelError = (e && e.message) || String(e);
+    faceLandmarker = null;
+    modelReady = false;
+    showCamError('Modell konnte nicht geladen werden. Bitte Internetverbindung prüfen und die Seite neu laden.');
+  }
+  modelLoading = false;
+  setStatus();
+}
+
+/* ------------------------------------------------------------------ */
+/* Linear algebra / Ridge                                              */
+/* ------------------------------------------------------------------ */
+function median(arr) {
+  if (!arr.length) return 0;
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return (s.length % 2) ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+function meanVec(arr) {
+  const d = arr[0].length;
+  const out = new Array(d).fill(0);
+  for (const f of arr) for (let i = 0; i < d; i++) out[i] += f[i];
+  for (let i = 0; i < d; i++) out[i] /= arr.length;
+  return out;
+}
+
+function cleanOutliers(samples) {
+  const n = samples.length;
+  if (n < 8) return samples;
+  const d = samples[0].length - 1; // exclude bias term
+  const med = [], scale = [];
+  for (let i = 0; i < d; i++) {
+    const vals = samples.map(s => s[i]);
+    const m = median(vals);
+    const mad = median(vals.map(v => Math.abs(v - m)));
+    med.push(m);
+    scale.push(Math.max(1.4826 * mad, 1e-4));
+  }
+  const scored = samples.map(s => {
+    let d2 = 0;
+    for (let i = 0; i < d; i++) { const z = (s[i] - med[i]) / scale[i]; d2 += z * z; }
+    return { s, dist: Math.sqrt(d2) };
+  });
+  const medDist = median(scored.map(o => o.dist)) || 1;
+  const limit = Math.max(3.5, medDist * 3);
+  let kept = scored.filter(o => o.dist <= limit).map(o => o.s);
+  if (kept.length < Math.ceil(n * 0.5)) {
+    kept = scored.sort((a, b) => a.dist - b.dist).slice(0, Math.ceil(n * 0.5)).map(o => o.s);
+  }
+  return kept;
+}
+
+function fitScaler(points) {
+  const d = points[0].features.length - 1;
+  const mean = new Array(d).fill(0), std = new Array(d).fill(0);
+  for (const p of points) for (let i = 0; i < d; i++) mean[i] += p.features[i];
+  for (let i = 0; i < d; i++) mean[i] /= points.length;
+  for (const p of points) {
+    for (let i = 0; i < d; i++) { const z = p.features[i] - mean[i]; std[i] += z * z; }
+  }
+  for (let i = 0; i < d; i++) {
+    std[i] = Math.sqrt(std[i] / points.length);
+    if (std[i] < 1e-8) std[i] = 1;
+  }
+  return { mean, std, d };
+}
+
+function standardize(features, sc) {
+  const out = new Array(sc.d + 1);
+  for (let i = 0; i < sc.d; i++) out[i] = (features[i] - sc.mean[i]) / sc.std[i];
+  out[sc.d] = 1; // bias
+  return out;
+}
+
+function solveLinear(A, b) {
+  const n = A.length;
+  const M = A.map((row, i) => row.concat([b[i]]));
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    }
+    if (Math.abs(M[piv][col]) < 1e-12) continue;
+    if (piv !== col) { const t = M[col]; M[col] = M[piv]; M[piv] = t; }
+    const pv = M[col][col];
+    for (let j = col; j <= n; j++) M[col][j] /= pv;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      if (f !== 0) for (let j = col; j <= n; j++) M[r][j] -= f * M[col][j];
+    }
+  }
+  return M.map(row => row[n]);
+}
+
+function fitRidge(points, sc, lambda) {
+  const n = sc.d + 1;
+  const XtX = Array.from({ length: n }, () => new Array(n).fill(0));
+  const XtyX = new Array(n).fill(0), XtyY = new Array(n).fill(0);
+  for (const p of points) {
+    const x = standardize(p.features, sc);
+    for (let i = 0; i < n; i++) {
+      XtyX[i] += x[i] * p.nx;
+      XtyY[i] += x[i] * p.ny;
+      for (let j = 0; j < n; j++) XtX[i][j] += x[i] * x[j];
+    }
+  }
+  for (let i = 0; i < sc.d; i++) XtX[i][i] += lambda; // bias is not penalized
+  const wX = solveLinear(XtX.map(r => r.slice()), XtyX);
+  const wY = solveLinear(XtX.map(r => r.slice()), XtyY);
+  return { wX, wY };
+}
+
+function predictWith(sc, wX, wY, features) {
+  const z = standardize(features, sc);
+  let nx = 0, ny = 0;
+  for (let i = 0; i < z.length; i++) { nx += z[i] * wX[i]; ny += z[i] * wY[i]; }
+  return { nx, ny };
+}
+
+function predict(features) {
+  if (!model) return { nx: 0.5, ny: 0.5 };
+  const f = (preferredModelType === 'iris') ? irisFeaturesFromFull(features) : features;
+  return predictWith(model.scaler, model.wX, model.wY, f);
+}
+
+function trainModel(points, W, H) {
+  const lambdas = [0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000];
+  const n = points.length;
+  let best = { lambda: 1, looPx: Infinity };
+
+  for (const lam of lambdas) {
+    let err = 0, cnt = 0;
+    for (let hold = 0; hold < n; hold++) {
+      const train = [];
+      for (let i = 0; i < n; i++) if (i !== hold) train.push(points[i]);
+      const sc = fitScaler(train);
+      const w = fitRidge(train, sc, lam);
+      const pr = predictWith(sc, w.wX, w.wY, points[hold].features);
+      const dx = (pr.nx - points[hold].nx) * W;
+      const dy = (pr.ny - points[hold].ny) * H;
+      err += Math.hypot(dx, dy);
+      cnt++;
+    }
+    const loo = err / cnt;
+    if (loo < best.looPx) best = { lambda: lam, looPx: loo };
+  }
+
+  const scaler = fitScaler(points);
+  const w = fitRidge(points, scaler, best.lambda);
+  return {
+    scaler, wX: w.wX, wY: w.wY,
+    lambda: best.lambda, looPx: best.looPx, n
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Calibration / Test sampling                                         */
+/* ------------------------------------------------------------------ */
+function showTarget(id, p) {
+  const el = $(id);
+  el.style.left = (p.x * window.innerWidth) + 'px';
+  el.style.top = (p.y * window.innerHeight) + 'px';
+  el.style.display = 'block';
+  el.classList.remove('pop');
+  void el.offsetWidth;
+  el.classList.add('pop');
+}
+
+async function collectSamples(token, opts) {
+  const settle = opts.settle, need = opts.need, timeout = opts.timeout;
+  const tSettle = performance.now();
+  while (performance.now() - tSettle < settle) {
+    if (token !== flowToken) return null;
+    await nextFrame();
+  }
+  const out = [];
+  let lastSeq = -1;
+  const t0 = performance.now();
+  const discardN = 4;
+  while (out.length < need && performance.now() - t0 < timeout) {
+    if (token !== flowToken) return null;
+    await nextFrame();
+    const now = performance.now();
+    if (lastDet.reason === 'blink' || now < blinkCooldownUntil) {
+      // discard frames shortly before the blink
+      const trim = Math.min(discardN, out.length);
+      if (trim > 0) out.splice(out.length - trim);
+      blinkCooldownUntil = Math.max(blinkCooldownUntil, now + 120);
+      continue;
+    }
+    if (lastDet.valid && lastDet.seq !== lastSeq) {
+      lastSeq = lastDet.seq;
+      out.push(lastDet.features);
+    }
+  }
+  return out;
+}
+
+async function requestFs() {
+  try {
+    const el = document.documentElement;
+    if (el.requestFullscreen && !document.fullscreenElement) await el.requestFullscreen();
+  } catch (e) { /* iPhone Safari has no element fullscreen – fine */ }
+}
+function exitFs() {
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+  } catch (e) {}
+}
+
+function calibrateFailed(msg) {
+  flowToken++;
+  exitFs();
+  model = null;
+  $('calib-point').style.display = 'none';
+  showScreen('camera');
+  showCamError(msg);
+}
+
+async function collectCalibRound(token, points, statusText) {
+  const roundData = [];
+  for (let i = 0; i < points.length; i++) {
+    if (token !== flowToken) return null;
+    showTarget('calib-point', points[i]);
+    $('calib-count').textContent = `Punkt ${i + 1} von ${points.length}`;
+    $('calib-status').textContent = statusText;
+    $('calib-bar').style.width = (i / points.length * 100) + '%';
+
+    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    if (samples === null) return null;
+    if (samples.length < 20) {
+      $('calib-status').textContent = 'Nochmal – ruhig auf den Punkt schauen';
+      samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+      if (samples === null) return null;
+    }
+    if (samples.length < 10) {
+      return 'fail';
+    }
+    const cleaned = cleanOutliers(samples);
+    roundData.push({ features: meanVec(cleaned), nx: points[i].x, ny: points[i].y });
+    $('calib-bar').style.width = ((i + 1) / points.length * 100) + '%';
+  }
+  return roundData;
+}
+
+function looErrorsFor(data, W, H, lambda) {
+  const lam = lambda || 1;
+  return data.map((p, i) => {
+    const train = data.filter((_, j) => j !== i);
+    if (train.length < 2) return 0;
+    const sc = fitScaler(train.map(q => ({ features: q.features })));
+    const w = fitRidge(train.map(q => ({ features: q.features, nx: q.nx, ny: q.ny })), sc, lam);
+    const pr = predictWith(sc, w.wX, w.wY, p.features);
+    return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
+  });
+}
+
+async function repeatBadPoints(token, data, points) {
+  const W = window.innerWidth, H = window.innerHeight;
+  let errs = [];
+  try { errs = looErrorsFor(data, W, H, 1); } catch (e) { return data; }
+  if (!errs.length) return data;
+  const med = median(errs);
+  const threshold = Math.max(90, med * 2);
+  for (let i = 0; i < data.length; i++) {
+    if (token !== flowToken) return null;
+    if (!(errs[i] > threshold)) continue;
+    const pt = points.find(p => p.x === data[i].nx && p.y === data[i].ny) || points[i % points.length];
+    showTarget('calib-point', pt);
+    $('calib-count').textContent = 'Punkt wiederholen';
+    $('calib-status').textContent = 'Schlechter Punkt – nochmal';
+    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    if (samples === null) return null;
+    if (samples.length < 10) continue;
+    data[i] = { features: meanVec(cleanOutliers(samples)), nx: pt.x, ny: pt.y };
+  }
+  return data;
+}
+
+function irisFeaturesFromFull(full) {
+  const last = full[full.length - 1];
+  return full.slice(0, 10).concat([last]);
+}
+
+async function startCalibration() {
+  if (!cameraActive || !modelReady) return;
+  blinkThreshold = computeBlinkThreshold();
+  const token = ++flowToken;
+  flowOrient = orientation();
+  showCamError('');
+  showScreen('calib');
+  requestFs();
+  $('calib-point').style.display = 'none';
+  $('calib-count').textContent = 'Kalibrierung';
+  $('calib-status').textContent = 'Gleich geht es los…';
+  $('calib-bar').style.width = '0%';
+  await wait(250);
+  if (token !== flowToken) return;
+
+  const pts = CALIB_POINTS;
+  let data = await collectCalibRound(token, pts, 'Auf den Punkt schauen');
+  if (data === null) return;
+  if (data === 'fail') {
+    calibrateFailed('Kalibrierung abgebrochen: Das Gesicht wurde nicht erkannt. Prüfe Licht und Abstand.');
+    return;
+  }
+  data = await repeatBadPoints(token, data, pts);
+  if (data === null) return;
+
+  if (headMoveEnabled) {
+    $('calib-status').textContent = 'Zweite Runde: Kopf leicht bewegen';
+    await wait(600);
+    if (token !== flowToken) return;
+    const data2 = await collectCalibRound(token, pts, 'Kopf leicht bewegen, auf Punkt schauen');
+    if (data2 === null) return;
+    if (data2 !== 'fail') {
+      data = data.concat(data2);
+    }
+  }
+
+  if (token !== flowToken) return;
+  $('calib-point').style.display = 'none';
+  $('calib-count').textContent = 'Modell wird berechnet…';
+  $('calib-status').textContent = 'Bitte kurz stillhalten';
+  await wait(40);
+  const W = window.innerWidth, H = window.innerHeight;
+  trainingData = data.slice();
+  modelIris = trainModel(trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny })), W, H);
+  modelFull = trainModel(trainingData, W, H);
+  preferredModelType = 'full';
+  model = modelFull;
+  calibSize = { w: W, h: H, orient: orientation() };
+  $('calib-count').textContent = 'Kalibrierung fertig';
+  $('calib-status').textContent = 'Test startet…';
+  await wait(350);
+  if (token !== flowToken) return;
+  startTest();
+}
+
+async function startTest() {
+  const token = ++flowToken;
+  showScreen('test');
+  $('test-result').classList.add('hidden');
+  $('test-actions').classList.add('hidden');
+  $('test-status').classList.remove('hidden');
+  $('test-point').style.display = 'none';
+  $('test-bar').style.width = '0%';
+  $('test-count').textContent = 'Test';
+  await wait(200);
+  if (token !== flowToken) return;
+
+  const pts = TEST_POINTS;
+  const errsIris = [], errsFull = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (token !== flowToken) return;
+    $('test-count').textContent = `Punkt ${i + 1} von ${pts.length}`;
+    $('test-status').textContent = 'Auf den Punkt schauen';
+    showTarget('test-point', pts[i]);
+    $('test-bar').style.width = (i / pts.length * 100) + '%';
+
+    const samples = await collectSamples(token, { settle: 600, need: 30, timeout: 2500 });
+    if (samples === null) return;
+    if (samples.length < 5) { errsIris.push(NaN); errsFull.push(NaN); continue; }
+    const predsIris = samples.map(f => {
+      const irisF = f.slice(0, 10).concat([f[f.length - 1]]);
+      return predictWith(modelIris.scaler, modelIris.wX, modelIris.wY, irisF);
+    });
+    const predsFull = samples.map(f => predictWith(modelFull.scaler, modelFull.wX, modelFull.wY, f));
+    const pxI = median(predsIris.map(p => p.nx * window.innerWidth));
+    const pyI = median(predsIris.map(p => p.ny * window.innerHeight));
+    const pxF = median(predsFull.map(p => p.nx * window.innerWidth));
+    const pyF = median(predsFull.map(p => p.ny * window.innerHeight));
+    errsIris.push(Math.hypot(pxI - pts[i].x * window.innerWidth, pyI - pts[i].y * window.innerHeight));
+    errsFull.push(Math.hypot(pxF - pts[i].x * window.innerWidth, pyF - pts[i].y * window.innerHeight));
+    $('test-bar').style.width = ((i + 1) / pts.length * 100) + '%';
+  }
+  if (token !== flowToken) return;
+
+  $('test-point').style.display = 'none';
+  $('test-status').classList.add('hidden');
+
+  const validIris = errsIris.filter(e => isFinite(e));
+  const validFull = errsFull.filter(e => isFinite(e));
+  const meanIris = validIris.length ? validIris.reduce((a, b) => a + b, 0) / validIris.length : NaN;
+  cons

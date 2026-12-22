@@ -32,6 +32,17 @@
   }
   body { overflow: hidden; line-height: 1.45; }
   ::selection { background: var(--accent); color: #fff; }
+  body.light {
+    --bg: #F5F5F7; --surface: #FFFFFF; --surface-2: #E9E9ED; --border: #D6D6DB;
+    --text: #111116; --muted: #4A4A52; --accent: #0066CC; --accent-soft: rgba(0,102,204,.12);
+    --good: #1E8E3E; --warn: #B26A00; --bad: #D93025;
+    color-scheme: light;
+  }
+  body.light .target::after { background: #111116; }
+  body.light .hint-pill { background: rgba(245,245,247,.88); color: #111116; border-color: rgba(0,0,0,.10); }
+  body.light .live-hint { background: rgba(255,255,255,.95); color: #111116; }
+  body.light .pill-btn { background: rgba(255,255,255,.92); color: #111116; }
+  body.light .zone { background: rgba(255,255,255,.75); color: #4A4A52; }
   button { font-family: inherit; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
   .hidden { display: none !important; }
 
@@ -297,7 +308,12 @@
         </div>
       </div>
       <div id="cam-error" class="error-box cam-error-wrap hidden"></div>
-      <div class="screen-footer">
+      <div class="cam-note" style="padding:0 16px 6px;font-size:13px;color:var(--muted);">Display-Helligkeit am iPhone auf Maximum stellen.</div>
+      <div class="screen-footer" style="gap:8px;">
+        <div style="display:flex;gap:8px;">
+          <button id="btn-light" class="btn secondary" style="flex:1;min-height:46px;font-size:15px;">Bildschirmlicht: aus</button>
+          <button id="btn-headmove" class="btn secondary" style="flex:1;min-height:46px;font-size:15px;">Kopfbewegung: aus</button>
+        </div>
         <button id="btn-calib-start" class="btn primary" disabled>Kamera starten…</button>
       </div>
     </section>
@@ -418,6 +434,18 @@ let flowOrient = 'portrait';
 let model = null;
 let calibSize = null;
 let lastTest = null;
+let lightMode = false;
+let headMoveEnabled = false;
+let blinkThreshold = 0.45;
+const blinkThresholdSamples = [];
+let blinkCooldownUntil = 0;
+let lastBlinkAt = 0;
+let trainingData = [];
+let modelIris = null;
+let modelFull = null;
+let preferredModelType = 'full';
+let patchCanvas = null, patchCtx = null;
+const PATCH_W = 16, PATCH_H = 8;
 
 const CALIB_POINTS = [
   { x: 0.12, y: 0.16 }, { x: 0.50, y: 0.16 }, { x: 0.88, y: 0.16 },
@@ -504,7 +532,7 @@ const filterY = new OneEuro(1.2, 0.012, 1.0);
 /* ------------------------------------------------------------------ */
 /* Feature extraction                                                  */
 /* ------------------------------------------------------------------ */
-function extractFeatures(lm, mat, aspect) {
+function extractIrisFeatures(lm, mat, aspect) {
   const P = (i) => ({ x: lm[i].x * aspect, y: lm[i].y });
 
   function eye(oI, iI, tI, bI, irI) {
@@ -550,9 +578,80 @@ function extractFeatures(lm, mat, aspect) {
   const hd = A.along - B.along;
   const open = (A.open + B.open) / 2;
 
-  const feats = [h, v, hd, pitch, yaw, roll, ay, ax, h * yaw, v * pitch, 1];
+  const iris10 = [h, v, hd, pitch, yaw, roll, ay, ax, h * yaw, v * pitch];
   const raw = { h, v, hd, open, pitch, yaw, roll, ax, ay, tx, ty, tz, eyeA: A, eyeB: B };
-  return { feats, raw };
+  return { iris10, raw };
+}
+
+/* ------------------------------------------------------------------ */
+/* Eye-patch features (grayscale, aligned, contrast-stretched)         */
+/* ------------------------------------------------------------------ */
+function ensurePatchCanvas(vw, vh) {
+  const scale = Math.min(1, 640 / (vw || 640));
+  const w = Math.max(1, Math.round((vw || 640) * scale));
+  const h = Math.max(1, Math.round((vh || 480) * scale));
+  if (!patchCanvas || patchCanvas.width !== w || patchCanvas.height !== h) {
+    patchCanvas = document.createElement('canvas');
+    patchCanvas.width = w; patchCanvas.height = h;
+    patchCtx = patchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  return { w, h, scale };
+}
+
+function sampleEyePatch(video, lm, outerIdx, innerIdx, patchW, patchH) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const { w: cw, h: ch } = ensurePatchCanvas(vw, vh);
+  try { patchCtx.drawImage(video, 0, 0, cw, ch); } catch (e) { return null; }
+  const img = patchCtx.getImageData(0, 0, cw, ch).data;
+  const o = lm[outerIdx], i = lm[innerIdx];
+  const cx = (o.x + i.x) / 2 * cw;
+  const cy = (o.y + i.y) / 2 * ch;
+  const dx = (i.x - o.x) * cw;
+  const dy = (i.y - o.y) * ch;
+  const eyeW = Math.hypot(dx, dy) || 1;
+  const angle = Math.atan2(dy, dx);
+  const cosA = Math.cos(-angle), sinA = Math.sin(-angle);
+  const scaleX = eyeW / patchW * 2.4;
+  const scaleY = eyeW / patchH * 1.5;
+  const out = new Float32Array(patchW * patchH);
+  for (let py = 0; py < patchH; py++) {
+    for (let px = 0; px < patchW; px++) {
+      const lx = (px - (patchW - 1) / 2) * scaleX;
+      const ly = (py - (patchH - 1) / 2) * scaleY;
+      const rx = lx * cosA - ly * sinA;
+      const ry = lx * sinA + ly * cosA;
+      const sx = cx + rx, sy = cy + ry;
+      const x0 = Math.floor(sx), y0 = Math.floor(sy);
+      const fx = sx - x0, fy = sy - y0;
+      const getGray = (x, y) => {
+        if (x < 0 || y < 0 || x >= cw || y >= ch) return 0;
+        const idx = (y * cw + x) * 4;
+        return 0.299 * img[idx] + 0.587 * img[idx + 1] + 0.114 * img[idx + 2];
+      };
+      const v = (1 - fx) * (1 - fy) * getGray(x0, y0)
+        + fx * (1 - fy) * getGray(x0 + 1, y0)
+        + (1 - fx) * fy * getGray(x0, y0 + 1)
+        + fx * fy * getGray(x0 + 1, y0 + 1);
+      out[py * patchW + px] = v;
+    }
+  }
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < out.length; i++) { if (out[i] < mn) mn = out[i]; if (out[i] > mx) mx = out[i]; }
+  const range = mx - mn || 1;
+  for (let i = 0; i < out.length; i++) out[i] = (out[i] - mn) / range;
+  return out;
+}
+
+function extractPatchFeatures(lm, video) {
+  const left = sampleEyePatch(video, lm, 33, 133, PATCH_W, PATCH_H);
+  const right = sampleEyePatch(video, lm, 263, 362, PATCH_W, PATCH_H);
+  const total = (left ? left.length : 0) + (right ? right.length : 0);
+  const out = new Array(total);
+  let o = 0;
+  if (left) for (let i = 0; i < left.length; i++) out[o++] = left[i];
+  if (right) for (let i = 0; i < right.length; i++) out[o++] = right[i];
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -612,21 +711,28 @@ function detectOnce(now) {
   const aspect = (detectorVideo.videoWidth && detectorVideo.videoHeight)
     ? detectorVideo.videoWidth / detectorVideo.videoHeight : 1;
 
-  let fx;
+  let iris;
   try {
-    fx = extractFeatures(lm, mat, aspect);
+    iris = extractIrisFeatures(lm, mat, aspect);
   } catch (e) {
     lastError = 'Feature: ' + ((e && e.message) || e);
     return { valid: false, reason: 'feature_error', seq };
   }
-  if (!hasBs && fx.raw.open < 0.12) blink = true;
+  const blinkNow = hasBs ? (blinkScore > blinkThreshold) : (iris.raw.open < 0.12);
+  if (blinkNow) blink = true;
+  if (blink) { lastBlinkAt = now; blinkCooldownUntil = now + 120; }
 
   const base = {
     seq, landmarks: lm, box: { minX, minY, maxX, maxY }, faceFrac,
-    blink, blinkScore, raw: fx.raw, detectMs: Math.max(0, performance.now() - now)
+    blink, blinkScore, raw: iris.raw, detectMs: Math.max(0, performance.now() - now)
   };
   if (blink) return Object.assign(base, { valid: false, reason: 'blink' });
-  return Object.assign(base, { valid: true, features: fx.feats });
+
+  // patch features (may be empty on failure)
+  let patch = [];
+  try { patch = extractPatchFeatures(lm, detectorVideo) || []; } catch (e) { patch = []; }
+  const features = iris.iris10.concat(patch).concat([1]);
+  return Object.assign(base, { valid: true, features });
 }
 
 async function tryCpuFallback() {
@@ -669,6 +775,10 @@ function startLoop() {
           const dt = now - fpsT0;
           if (dt >= 500) { fps = Math.round(fpsCount * 1000 / dt); fpsCount = 0; fpsT0 = now; }
           if (state === 'camera') {
+            if (det && det.blinkScore !== undefined) {
+              blinkThresholdSamples.push(det.blinkScore);
+              if (blinkThresholdSamples.length > 300) blinkThresholdSamples.shift();
+            }
             updateCameraUI(det);
             drawCameraOverlay(det);
           } else if (state === 'live') {
@@ -793,6 +903,14 @@ function drawCameraOverlay(det) {
   }
 }
 
+function computeBlinkThreshold() {
+  if (blinkThresholdSamples.length < 20) return 0.45;
+  const med = median(blinkThresholdSamples);
+  const mad = median(blinkThresholdSamples.map(v => Math.abs(v - med)));
+  const std = Math.max(1.4826 * mad, 0.05);
+  return clamp(med + 3 * std, 0.30, 0.75);
+}
+
 /* ------------------------------------------------------------------ */
 /* Camera start (iOS-safe)                                             */
 /* ------------------------------------------------------------------ */
@@ -834,7 +952,7 @@ async function startCamera() {
     try {
       s = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        video: { facingMode: { ideal: 'user' }, width: { ideal: 1920, min: 1280 }, height: { ideal: 1080, min: 720 } }
       });
     } catch (e) {
       if (e && (e.name === 'OverconstrainedError' || e.name === 'TypeError')) {
@@ -1016,7 +1134,8 @@ function predictWith(sc, wX, wY, features) {
 
 function predict(features) {
   if (!model) return { nx: 0.5, ny: 0.5 };
-  return predictWith(model.scaler, model.wX, model.wY, features);
+  const f = (preferredModelType === 'iris') ? irisFeaturesFromFull(features) : features;
+  return predictWith(model.scaler, model.wX, model.wY, f);
 }
 
 function trainModel(points, W, H) {
@@ -1070,13 +1189,22 @@ async function collectSamples(token, opts) {
     await nextFrame();
   }
   const out = [];
-  let lastName = -1;
+  let lastSeq = -1;
   const t0 = performance.now();
+  const discardN = 4;
   while (out.length < need && performance.now() - t0 < timeout) {
     if (token !== flowToken) return null;
     await nextFrame();
-    if (lastDet.valid && lastDet.seq !== lastName) {
-      lastName = lastDet.seq;
+    const now = performance.now();
+    if (lastDet.reason === 'blink' || now < blinkCooldownUntil) {
+      // discard frames shortly before the blink
+      const trim = Math.min(discardN, out.length);
+      if (trim > 0) out.splice(out.length - trim);
+      blinkCooldownUntil = Math.max(blinkCooldownUntil, now + 120);
+      continue;
+    }
+    if (lastDet.valid && lastDet.seq !== lastSeq) {
+      lastSeq = lastDet.seq;
       out.push(lastDet.features);
     }
   }
@@ -1104,8 +1232,74 @@ function calibrateFailed(msg) {
   showCamError(msg);
 }
 
+async function collectCalibRound(token, points, statusText) {
+  const roundData = [];
+  for (let i = 0; i < points.length; i++) {
+    if (token !== flowToken) return null;
+    showTarget('calib-point', points[i]);
+    $('calib-count').textContent = `Punkt ${i + 1} von ${points.length}`;
+    $('calib-status').textContent = statusText;
+    $('calib-bar').style.width = (i / points.length * 100) + '%';
+
+    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    if (samples === null) return null;
+    if (samples.length < 20) {
+      $('calib-status').textContent = 'Nochmal – ruhig auf den Punkt schauen';
+      samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+      if (samples === null) return null;
+    }
+    if (samples.length < 10) {
+      return 'fail';
+    }
+    const cleaned = cleanOutliers(samples);
+    roundData.push({ features: meanVec(cleaned), nx: points[i].x, ny: points[i].y });
+    $('calib-bar').style.width = ((i + 1) / points.length * 100) + '%';
+  }
+  return roundData;
+}
+
+function looErrorsFor(data, W, H, lambda) {
+  const lam = lambda || 1;
+  return data.map((p, i) => {
+    const train = data.filter((_, j) => j !== i);
+    if (train.length < 2) return 0;
+    const sc = fitScaler(train.map(q => ({ features: q.features })));
+    const w = fitRidge(train.map(q => ({ features: q.features, nx: q.nx, ny: q.ny })), sc, lam);
+    const pr = predictWith(sc, w.wX, w.wY, p.features);
+    return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
+  });
+}
+
+async function repeatBadPoints(token, data, points) {
+  const W = window.innerWidth, H = window.innerHeight;
+  let errs = [];
+  try { errs = looErrorsFor(data, W, H, 1); } catch (e) { return data; }
+  if (!errs.length) return data;
+  const med = median(errs);
+  const threshold = Math.max(90, med * 2);
+  for (let i = 0; i < data.length; i++) {
+    if (token !== flowToken) return null;
+    if (!(errs[i] > threshold)) continue;
+    const pt = points.find(p => p.x === data[i].nx && p.y === data[i].ny) || points[i % points.length];
+    showTarget('calib-point', pt);
+    $('calib-count').textContent = 'Punkt wiederholen';
+    $('calib-status').textContent = 'Schlechter Punkt – nochmal';
+    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    if (samples === null) return null;
+    if (samples.length < 10) continue;
+    data[i] = { features: meanVec(cleanOutliers(samples)), nx: pt.x, ny: pt.y };
+  }
+  return data;
+}
+
+function irisFeaturesFromFull(full) {
+  const last = full[full.length - 1];
+  return full.slice(0, 10).concat([last]);
+}
+
 async function startCalibration() {
   if (!cameraActive || !modelReady) return;
+  blinkThreshold = computeBlinkThreshold();
   const token = ++flowToken;
   flowOrient = orientation();
   showCamError('');
@@ -1119,37 +1313,38 @@ async function startCalibration() {
   if (token !== flowToken) return;
 
   const pts = CALIB_POINTS;
-  const data = [];
-  for (let i = 0; i < pts.length; i++) {
-    if (token !== flowToken) return;
-    showTarget('calib-point', pts[i]);
-    $('calib-count').textContent = `Punkt ${i + 1} von ${pts.length}`;
-    $('calib-status').textContent = 'Auf den Punkt schauen';
-    $('calib-bar').style.width = (i / pts.length * 100) + '%';
-
-    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
-    if (samples === null) return;
-    if (samples.length < 20) {
-      $('calib-status').textContent = 'Nochmal – ruhig auf den Punkt schauen';
-      samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
-      if (samples === null) return;
-    }
-    if (samples.length < 10) {
-      calibrateFailed('Kalibrierung abgebrochen: Das Gesicht wurde nicht erkannt. Prüfe Licht und Abstand.');
-      return;
-    }
-    const cleaned = cleanOutliers(samples);
-    data.push({ features: meanVec(cleaned), nx: pts[i].x, ny: pts[i].y });
-    $('calib-bar').style.width = ((i + 1) / pts.length * 100) + '%';
+  let data = await collectCalibRound(token, pts, 'Auf den Punkt schauen');
+  if (data === null) return;
+  if (data === 'fail') {
+    calibrateFailed('Kalibrierung abgebrochen: Das Gesicht wurde nicht erkannt. Prüfe Licht und Abstand.');
+    return;
   }
-  if (token !== flowToken) return;
+  data = await repeatBadPoints(token, data, pts);
+  if (data === null) return;
 
+  if (headMoveEnabled) {
+    $('calib-status').textContent = 'Zweite Runde: Kopf leicht bewegen';
+    await wait(600);
+    if (token !== flowToken) return;
+    const data2 = await collectCalibRound(token, pts, 'Kopf leicht bewegen, auf Punkt schauen');
+    if (data2 === null) return;
+    if (data2 !== 'fail') {
+      data = data.concat(data2);
+    }
+  }
+
+  if (token !== flowToken) return;
   $('calib-point').style.display = 'none';
   $('calib-count').textContent = 'Modell wird berechnet…';
   $('calib-status').textContent = 'Bitte kurz stillhalten';
   await wait(40);
-  model = trainModel(data, window.innerWidth, window.innerHeight);
-  calibSize = { w: window.innerWidth, h: window.innerHeight, orient: orientation() };
+  const W = window.innerWidth, H = window.innerHeight;
+  trainingData = data.slice();
+  modelIris = trainModel(trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny })), W, H);
+  modelFull = trainModel(trainingData, W, H);
+  preferredModelType = 'full';
+  model = modelFull;
+  calibSize = { w: W, h: H, orient: orientation() };
   $('calib-count').textContent = 'Kalibrierung fertig';
   $('calib-status').textContent = 'Test startet…';
   await wait(350);
@@ -1170,7 +1365,7 @@ async function startTest() {
   if (token !== flowToken) return;
 
   const pts = TEST_POINTS;
-  const errs = [];
+  const errsIris = [], errsFull = [];
   for (let i = 0; i < pts.length; i++) {
     if (token !== flowToken) return;
     $('test-count').textContent = `Punkt ${i + 1} von ${pts.length}`;
@@ -1180,11 +1375,18 @@ async function startTest() {
 
     const samples = await collectSamples(token, { settle: 600, need: 30, timeout: 2500 });
     if (samples === null) return;
-    if (samples.length < 5) { errs.push(NaN); continue; }
-    const preds = samples.map(f => predict(f));
-    const px = median(preds.map(p => p.nx * window.innerWidth));
-    const py = median(preds.map(p => p.ny * window.innerHeight));
-    errs.push(Math.hypot(px - pts[i].x * window.innerWidth, py - pts[i].y * window.innerHeight));
+    if (samples.length < 5) { errsIris.push(NaN); errsFull.push(NaN); continue; }
+    const predsIris = samples.map(f => {
+      const irisF = f.slice(0, 10).concat([f[f.length - 1]]);
+      return predictWith(modelIris.scaler, modelIris.wX, modelIris.wY, irisF);
+    });
+    const predsFull = samples.map(f => predictWith(modelFull.scaler, modelFull.wX, modelFull.wY, f));
+    const pxI = median(predsIris.map(p => p.nx * window.innerWidth));
+    const pyI = median(predsIris.map(p => p.ny * window.innerHeight));
+    const pxF = median(predsFull.map(p => p.nx * window.innerWidth));
+    const pyF = median(predsFull.map(p => p.ny * window.innerHeight));
+    errsIris.push(Math.hypot(pxI - pts[i].x * window.innerWidth, pyI - pts[i].y * window.innerHeight));
+    errsFull.push(Math.hypot(pxF - pts[i].x * window.innerWidth, pyF - pts[i].y * window.innerHeight));
     $('test-bar').style.width = ((i + 1) / pts.length * 100) + '%';
   }
   if (token !== flowToken) return;
@@ -1192,8 +1394,16 @@ async function startTest() {
   $('test-point').style.display = 'none';
   $('test-status').classList.add('hidden');
 
-  const valid = errs.filter(e => isFinite(e));
-  const meanPx = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : NaN;
+  const validIris = errsIris.filter(e => isFinite(e));
+  const validFull = errsFull.filter(e => isFinite(e));
+  const meanIris = validIris.length ? validIris.reduce((a, b) => a + b, 0) / validIris.length : NaN;
+  const meanFull = validFull.length ? validFull.reduce((a, b) => a + b, 0) / validFull.length : NaN;
+
+  const better = (isFinite(meanFull) && (!isFinite(meanIris) || meanFull <= meanIris)) ? 'full' : 'iris';
+  preferredModelType = better;
+  model = better === 'full' ? modelFull : modelIris;
+
+  const meanPx = better === 'full' ? meanFull : meanIris;
   const diag = Math.hypot(window.innerWidth, window.innerHeight);
   const ratio = isFinite(meanPx) ? meanPx / diag : 1;
   let quality = 'Keine Daten';
@@ -1204,11 +1414,13 @@ async function startTest() {
     else quality = 'Zu ungenau';
   }
   const recommendZone = !isFinite(meanPx) || ratio >= 0.12;
-  lastTest = { valid: valid.length, total: pts.length, meanPx, ratio, quality, recommendZone };
+  lastTest = { valid: validFull.length, total: pts.length, meanPx, meanIris, meanFull, ratio, quality, recommendZone, better };
 
   $('test-count').textContent = 'Testergebnis';
   $('res-big').textContent = isFinite(meanPx) ? Math.round(meanPx) + ' px' : 'Keine Daten';
-  $('res-sub').textContent = `${valid.length} von ${pts.length} Punkten ausgewertet · ${quality}`;
+  const irisTxt = isFinite(meanIris) ? Math.round(meanIris) + ' px' : '–';
+  const fullTxt = isFinite(meanFull) ? Math.round(meanFull) + ' px' : '–';
+  $('res-sub').textContent = `Mit Augenausschnitten: ${fullTxt} · Nur Iris: ${irisTxt} · ${validFull.length} von ${pts.length} Punkten · ${quality}`;
   $('res-note').textContent = recommendZone
     ? 'Die Abweichung ist zu groß für freie Blickpunkte. Wechsle in den Zonenmodus (6 große Felder) oder kalibriere neu.'
     : 'Die Abweichung liegt im brauchbaren Bereich. Du kannst den Live-Modus starten.';
@@ -1335,7 +1547,11 @@ function handleLiveFrame(det, now) {
   if (det.reason === 'no_face') { showHint('Kein Gesicht erkannt'); return; }
   if (det.reason === 'multiple') { showHint('Mehrere Gesichter erkannt'); return; }
   if (det.reason === 'detect_error') { showHint('Erkennungsfehler'); return; }
-  if (det.reason === 'blink') { hint.classList.add('hidden'); return; }
+  if (det.reason === 'blink' || performance.now() < blinkCooldownUntil) {
+    blinkCooldownUntil = Math.max(blinkCooldownUntil, performance.now() + 120);
+    hint.classList.add('hidden');
+    return; // freeze gaze point
+  }
   if (!det.valid) return;
   hint.classList.add('hidden');
 
@@ -1398,6 +1614,22 @@ function startLive(mode) {
   resizeLiveCanvases();
   applyLiveMode();
   $('live-hint').classList.add('hidden');
+}
+
+function retrainModels() {
+  const W = window.innerWidth, H = window.innerHeight;
+  if (!trainingData.length) return;
+  const irisPts = trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny }));
+  modelIris = trainModel(irisPts, W, H);
+  modelFull = trainModel(trainingData, W, H);
+  model = preferredModelType === 'iris' ? modelIris : modelFull;
+}
+
+function addTrainingPoint(nx, ny) {
+  if (!lastDet || !lastDet.valid || !lastDet.features) return false;
+  trainingData.push({ features: lastDet.features.slice(), nx: clamp(nx, 0, 1), ny: clamp(ny, 0, 1) });
+  try { retrainModels(); } catch (e) { lastError = 'Retrain: ' + ((e && e.message) || e); }
+  return true;
 }
 
 function saveHeatmap() {
@@ -1622,10 +1854,28 @@ $('btn-heat').addEventListener('click', () => {
   drawHeat();
 });
 $('btn-save-heat').addEventListener('click', saveHeatmap);
+$('btn-light').addEventListener('click', () => {
+  lightMode = !lightMode;
+  document.body.classList.toggle('light', lightMode);
+  $('btn-light').textContent = lightMode ? 'Bildschirmlicht: an' : 'Bildschirmlicht: aus';
+});
+$('btn-headmove').addEventListener('click', () => {
+  headMoveEnabled = !headMoveEnabled;
+  $('btn-headmove').textContent = headMoveEnabled ? 'Kopfbewegung: an' : 'Kopfbewegung: aus';
+});
 $('debug-close').addEventListener('click', () => toggleDebug(false));
 document.querySelectorAll('.debug-toggle').forEach(b => b.addEventListener('click', () => toggleDebug()));
 document.addEventListener('pointerdown', () => {
   if (stream && (previewVideo.paused || detectorVideo.paused)) retryPlay();
+}, { passive: true });
+document.addEventListener('pointerdown', (e) => {
+  if (state !== 'live') return;
+  const t = e.target;
+  if (t && (t.tagName === 'BUTTON' || t.closest('button'))) return;
+  if (!lastDet || !lastDet.valid) { showToast('Kein Gesicht erkannt'); return; }
+  const nx = e.clientX / window.innerWidth;
+  const ny = e.clientY / window.innerHeight;
+  if (addTrainingPoint(nx, ny)) showToast('Trainingspunkt hinzugefügt');
 }, { passive: true });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && stream) retryPlay();

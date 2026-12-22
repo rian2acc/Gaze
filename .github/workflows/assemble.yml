@@ -1,0 +1,19 @@
+name: assemble
+on:
+  workflow_dispatch:
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble index.html
+        run: |
+          cat _part1.txt _part2.txt _part3.txt _part4.txt > index.html
+          rm -f _part1.txt _part2.txt _part3.txt _part4.txt
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          git commit -m "Assemble index.html" || echo "no changes"
+          git push

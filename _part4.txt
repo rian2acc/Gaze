@@ -1,0 +1,438 @@
+  lastTest = { valid: valid.length, total: pts.length, meanPx, ratio, quality, recommendZone };
+
+  $('test-count').textContent = 'Testergebnis';
+  $('res-big').textContent = isFinite(meanPx) ? Math.round(meanPx) + ' px' : 'Keine Daten';
+  $('res-sub').textContent = `${valid.length} von ${pts.length} Punkten ausgewertet · ${quality}`;
+  $('res-note').textContent = recommendZone
+    ? 'Die Abweichung ist zu groß für freie Blickpunkte. Wechsle in den Zonenmodus (6 große Felder) oder kalibriere neu.'
+    : 'Die Abweichung liegt im brauchbaren Bereich. Du kannst den Live-Modus starten.';
+  $('btn-test-primary').textContent = recommendZone ? 'Zonenmodus starten' : 'Live-Modus starten';
+  $('test-result').classList.remove('hidden');
+  $('test-actions').classList.remove('hidden');
+  if (debugOn) updateDebug();
+}
+
+/* ------------------------------------------------------------------ */
+/* Live mode                                                           */
+/* ------------------------------------------------------------------ */
+let liveMode = 'point';
+let trailOn = true, heatOn = false;
+const liveState = {
+  fx: null, fy: null, trail: [], heat: null,
+  lastHeatAt: 0, dwellIdx: -1, dwellStart: 0, selectedUntil: 0
+};
+
+function resetLive() {
+  liveState.fx = null; liveState.fy = null; liveState.trail = [];
+  liveState.heat = { w: 48, h: 34, grid: new Float32Array(48 * 34) };
+  liveState.lastHeatAt = 0;
+  liveState.dwellIdx = -1; liveState.dwellStart = 0; liveState.selectedUntil = 0;
+  filterX.reset(); filterY.reset();
+}
+
+function initZones() {
+  const g = $('zone-grid');
+  g.innerHTML = '';
+  for (let i = 0; i < 6; i++) {
+    const d = document.createElement('div');
+    d.className = 'zone';
+    d.textContent = String(i + 1);
+    g.appendChild(d);
+  }
+}
+
+function resizeLiveCanvases() {
+  const W = window.innerWidth, H = window.innerHeight;
+  for (const id of ['heat-canvas', 'trail-canvas']) {
+    const c = $(id);
+    c.width = W; c.height = H;
+  }
+}
+
+function heatColor(v) {
+  const hue = 225 - 225 * Math.min(1, v); // blue -> red
+  return `hsla(${hue}, 95%, ${52 + 10 * v}%, ${0.18 + 0.62 * v})`;
+}
+
+function heatAdd(x, y) {
+  const h = liveState.heat;
+  if (!h) return;
+  const gx = Math.floor(x / window.innerWidth * h.w);
+  const gy = Math.floor(y / window.innerHeight * h.h);
+  if (gx < 0 || gx >= h.w || gy < 0 || gy >= h.h) return;
+  h.grid[gy * h.w + gx] += 1;
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!dx && !dy) continue;
+    const nx = gx + dx, ny = gy + dy;
+    if (nx >= 0 && nx < h.w && ny >= 0 && ny < h.h) h.grid[ny * h.w + nx] += 0.25;
+  }
+}
+
+function drawHeat() {
+  const c = $('heat-canvas');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!heatOn || liveMode !== 'point' || !liveState.heat) return;
+  const h = liveState.heat;
+  let max = 1;
+  for (let i = 0; i < h.grid.length; i++) if (h.grid[i] > max) max = h.grid[i];
+  const cw = c.width / h.w, ch = c.height / h.h;
+  for (let y = 0; y < h.h; y++) for (let x = 0; x < h.w; x++) {
+    const v = h.grid[y * h.w + x] / max;
+    if (v <= 0.02) continue;
+    ctx.fillStyle = heatColor(v);
+    ctx.fillRect(x * cw, y * ch, cw + 1, ch + 1);
+  }
+}
+
+function drawTrail() {
+  const c = $('trail-canvas');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!trailOn || liveMode !== 'point') return;
+  const tr = liveState.trail;
+  if (tr.length < 2) return;
+  ctx.lineWidth = 2.5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (let i = 1; i < tr.length; i++) {
+    const a = i / tr.length;
+    ctx.strokeStyle = `rgba(10,132,255,${0.08 + 0.55 * a})`;
+    ctx.beginPath();
+    ctx.moveTo(tr[i - 1].x, tr[i - 1].y);
+    ctx.lineTo(tr[i].x, tr[i].y);
+    ctx.stroke();
+  }
+}
+
+function handleZones(nx, ny, now) {
+  const col = nx < 0.5 ? 0 : 1;
+  const row = clamp(Math.floor(ny * 3), 0, 2);
+  const idx = row * 2 + col;
+  const cells = $('zone-grid').children;
+  const flash = now <= liveState.selectedUntil;
+  for (let i = 0; i < cells.length; i++) {
+    cells[i].classList.toggle('active', i === idx && !flash);
+    cells[i].classList.toggle('selected', i === idx && flash);
+  }
+  if (liveState.dwellIdx !== idx) {
+    liveState.dwellIdx = idx;
+    liveState.dwellStart = now;
+  } else if (!flash && now - liveState.dwellStart > 1100) {
+    liveState.selectedUntil = now + 800;
+    liveState.dwellStart = 1e15; // require leaving the zone before the next selection
+  }
+}
+
+function handleLiveFrame(det, now) {
+  const hint = $('live-hint');
+  const showHint = (t) => { hint.textContent = t; hint.classList.remove('hidden'); };
+  if (!det || det.reason === 'none' || det.reason === 'no_video') return;
+  if (det.reason === 'no_face') { showHint('Kein Gesicht erkannt'); return; }
+  if (det.reason === 'multiple') { showHint('Mehrere Gesichter erkannt'); return; }
+  if (det.reason === 'detect_error') { showHint('Erkennungsfehler'); return; }
+  if (det.reason === 'blink') { hint.classList.add('hidden'); return; }
+  if (!det.valid) return;
+  hint.classList.add('hidden');
+
+  const W = window.innerWidth, H = window.innerHeight;
+  const pr = predict(det.features);
+  const nx = clamp(pr.nx, 0, 1), ny = clamp(pr.ny, 0, 1);
+  if (liveMode === 'zone') { handleZones(nx, ny, now); return; }
+
+  const px = nx * W, py = ny * H;
+  // Snap to raw position after a big jump (saccade) so the filter does not lag.
+  const jump = Math.min(W, H) * 0.22;
+  if (liveState.fx === null || Math.hypot(px - liveState.fx, py - liveState.fy) > jump) {
+    filterX.reset(); filterY.reset();
+    liveState.trail = [];
+  }
+  const fx = filterX.filter(px, now);
+  const fy = filterY.filter(py, now);
+  liveState.fx = fx; liveState.fy = fy;
+
+  const dot = $('gaze-dot');
+  dot.style.transform = `translate3d(${fx}px, ${fy}px, 0) translate(-50%, -50%)`;
+
+  const tr = liveState.trail;
+  if (tr.length === 0 || Math.hypot(fx - tr[tr.length - 1].x, fy - tr[tr.length - 1].y) > 2.5) {
+    tr.push({ x: fx, y: fy });
+    if (tr.length > 70) tr.shift();
+  }
+  if (now - liveState.lastHeatAt > 60) { liveState.lastHeatAt = now; heatAdd(fx, fy); }
+  drawTrail();
+  drawHeat();
+}
+
+function applyLiveMode() {
+  const zone = liveMode === 'zone';
+  $('zone-grid').classList.toggle('hidden', !zone);
+  $('gaze-dot').classList.toggle('hidden', zone);
+  $('heat-canvas').classList.toggle('hidden', zone);
+  $('trail-canvas').classList.toggle('hidden', zone);
+  $('btn-trail').classList.toggle('hidden', zone);
+  $('btn-heat').classList.toggle('hidden', zone);
+  $('btn-save-heat').classList.toggle('hidden', zone);
+  $('btn-mode').textContent = zone ? 'Punkt' : 'Zone';
+  $('live-title').textContent = zone ? 'Zonen' : 'Live';
+  $('btn-trail').setAttribute('aria-pressed', String(trailOn));
+  $('btn-heat').setAttribute('aria-pressed', String(heatOn));
+  liveState.dwellIdx = -1; liveState.dwellStart = 0; liveState.selectedUntil = 0;
+  liveState.fx = null; liveState.fy = null; liveState.trail = [];
+  filterX.reset(); filterY.reset();
+  for (const c of $('zone-grid').children) c.classList.remove('active', 'selected');
+  drawTrail();
+  drawHeat();
+}
+
+function startLive(mode) {
+  flowToken++;
+  liveMode = (mode === 'zone') ? 'zone' : 'point';
+  resetLive();
+  showScreen('live');
+  requestFs();
+  resizeLiveCanvases();
+  applyLiveMode();
+  $('live-hint').classList.add('hidden');
+}
+
+function saveHeatmap() {
+  const h = liveState.heat;
+  if (!h) return;
+  const W = 1400, H = Math.round(W * window.innerHeight / window.innerWidth);
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#0B0B0D';
+  ctx.fillRect(0, 0, W, H);
+  let max = 1;
+  for (let i = 0; i < h.grid.length; i++) if (h.grid[i] > max) max = h.grid[i];
+  const cw = W / h.w, ch = H / h.h;
+  for (let y = 0; y < h.h; y++) for (let x = 0; x < h.w; x++) {
+    const v = h.grid[y * h.w + x] / max;
+    if (v <= 0.02) continue;
+    ctx.fillStyle = heatColor(v);
+    ctx.fillRect(x * cw, y * ch, cw + 1, ch + 1);
+  }
+  const a = document.createElement('a');
+  a.href = c.toDataURL('image/png');
+  a.download = 'gaze-heatmap.png';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast('Heatmap gespeichert');
+}
+
+/* ------------------------------------------------------------------ */
+/* Debug panel                                                         */
+/* ------------------------------------------------------------------ */
+function toggleDebug(force) {
+  debugOn = typeof force === 'boolean' ? force : !debugOn;
+  $('debug-panel').classList.toggle('hidden', !debugOn);
+  document.querySelectorAll('.debug-toggle').forEach(b => b.setAttribute('aria-pressed', String(debugOn)));
+  if (debugOn) updateDebug();
+}
+
+function drawDebugIris() {
+  const c = $('dbg-iris');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  const src = detectorVideo;
+  if (src && src.readyState >= 2 && src.videoWidth) {
+    ctx.save();
+    ctx.translate(w, 0); ctx.scale(-1, 1);
+    try { ctx.drawImage(src, 0, 0, w, h); } catch (e) {}
+    ctx.restore();
+  }
+  const lm = lastDet && lastDet.landmarks;
+  if (lm) {
+    for (const i of [468, 473]) {
+      ctx.fillStyle = '#0A84FF';
+      ctx.beginPath();
+      ctx.arc((1 - lm[i].x) * w, lm[i].y * h, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (const i of [33, 133, 263, 362]) {
+      ctx.fillStyle = 'rgba(255,255,255,.85)';
+      ctx.beginPath();
+      ctx.arc((1 - lm[i].x) * w, lm[i].y * h, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function updateDebug() {
+  const lines = [];
+  const track = stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+  const res = (previewVideo.videoWidth && previewVideo.videoHeight)
+    ? `${previewVideo.videoWidth}×${previewVideo.videoHeight}` : '–';
+  lines.push('KAMERA  ' + (cameraActive ? 'aktiv' : 'aus') + ' · ' + res +
+    (camSettings.facingMode ? ' · ' + camSettings.facingMode : '') +
+    (camError ? ' · FEHLER: ' + camError : ''));
+  if (track) {
+    lines.push('TRACK   ' + track.readyState + ' · ' + (track.muted ? 'stumm' : 'ok') + ' · ' +
+      (track.label || '').slice(0, 48));
+  }
+  lines.push('MODELL  ' + (modelError ? 'FEHLER: ' + modelError : modelReady ? `bereit (${delegateUsed})` : modelLoading ? 'lädt…' : 'aus') +
+    (cpuFallbackTried ? ' · CPU-Fallback versucht' : ''));
+  lines.push('LOOP    ' + (running ? 'an' : 'aus') + ' · ' + fps + ' fps · rAF: ' + (lastDet.reason || '-') +
+    (lastDet.detectMs ? ' · ' + lastDet.detectMs.toFixed(0) + ' ms' : ''));
+
+  const d = lastDet || {};
+  let face = d.valid ? 'ja' : (d.reason || 'nein');
+  if (d.reason === 'blink') face = 'ja (Blinzeln)';
+  lines.push('GESICHT ' + face +
+    (d.faceFrac ? ` · Breite ${(d.faceFrac * 100).toFixed(0)}%` : '') +
+    (lum !== null ? ` · Licht ${lum.toFixed(0)}` : ''));
+
+  if (d.raw) {
+    const r = d.raw;
+    lines.push('');
+    lines.push('ROHWERTE');
+    lines.push(` Iris    h ${r.h.toFixed(3)}  v ${r.v.toFixed(3)}  diff ${r.hd.toFixed(3)}  offen ${r.open.toFixed(2)}`);
+    lines.push(` Augen   A(h ${r.eyeA.along.toFixed(3)} v ${r.eyeA.perp.toFixed(3)})  B(h ${r.eyeB.along.toFixed(3)} v ${r.eyeB.perp.toFixed(3)})`);
+    lines.push(` Kopf    pitch ${r.pitch.toFixed(3)}  yaw ${r.yaw.toFixed(3)}  roll ${r.roll.toFixed(3)}`);
+    lines.push(` Kopf    ax ${r.ax.toFixed(3)}  ay ${r.ay.toFixed(3)}  tz ${r.tz.toFixed(1)}`);
+  }
+
+  if (model) {
+    lines.push('');
+    lines.push(`MODELL  λ=${model.lambda} · LOO ${Math.round(model.looPx)} px · ${model.n} Punkte`);
+    if (lastDet.valid) {
+      const pr = predict(lastDet.features);
+      lines.push(` VORHERSAGE nx ${pr.nx.toFixed(3)}  ny ${pr.ny.toFixed(3)}`);
+    }
+  }
+  if (lastTest) {
+    lines.push(`TEST    ${lastTest.valid}/${lastTest.total} · ${isFinite(lastTest.meanPx) ? Math.round(lastTest.meanPx) + ' px' : '–'} · ${lastTest.quality}${lastTest.recommendZone ? ' · Zone empfohlen' : ''}`);
+  }
+  lines.push('');
+  lines.push('FEHLER  ' + (lastError || camError || modelError || 'keine'));
+  $('debug-content').textContent = lines.join('\n');
+  drawDebugIris();
+}
+
+/* ------------------------------------------------------------------ */
+/* Navigation                                                          */
+/* ------------------------------------------------------------------ */
+function cancelToCamera() {
+  flowToken++;
+  exitFs();
+  $('calib-point').style.display = 'none';
+  $('test-point').style.display = 'none';
+  $('test-result').classList.add('hidden');
+  $('test-actions').classList.add('hidden');
+  $('live-hint').classList.add('hidden');
+  showScreen('camera');
+}
+
+function updateCalibButton() {
+  const btn = $('btn-calib-start');
+  if (!btn) return;
+  const recentFace = faceSeenAt > 0 && (performance.now() - faceSeenAt < 2000);
+  const ready = cameraActive && modelReady && recentFace;
+  btn.disabled = !ready;
+  btn.textContent = !cameraActive ? 'Kamera startet…'
+    : !modelReady ? 'Modell wird geladen…'
+    : !recentFace ? 'Warte auf Gesicht…'
+    : 'Kalibrierung starten';
+}
+
+function onResize() {
+  resizeLiveCanvases();
+  if (!calibSize && !flowOrient) return;
+  if (state === 'calib' || state === 'test') {
+    if (orientation() !== flowOrient) {
+      cancelToCamera();
+      showCamError('Bildschirm gedreht. Bitte neu kalibrieren.');
+    }
+    return;
+  }
+  if (state === 'live' && calibSize) {
+    const dw = Math.abs(window.innerWidth - calibSize.w);
+    const dh = Math.abs(window.innerHeight - calibSize.h);
+    if (orientation() !== calibSize.orient || dw > 6 || dh > Math.max(140, calibSize.h * 0.22)) {
+      cancelToCamera();
+      showCamError('Bildschirmgröße geändert. Bitte neu kalibrieren.');
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Events                                                              */
+/* ------------------------------------------------------------------ */
+let starting = false;
+$('btn-start').addEventListener('click', async () => {
+  if (starting) return;
+  starting = true;
+  const btn = $('btn-start');
+  btn.disabled = true;
+  btn.textContent = 'Kamera wird gestartet…';
+  $('intro-error').classList.add('hidden');
+
+  const pCam = startCamera();
+  loadModel();
+  const ok = await pCam;
+
+  if (!ok) {
+    starting = false;
+    btn.disabled = false;
+    btn.textContent = 'Kamera starten';
+    $('intro-error').textContent = camError || 'Kamera konnte nicht gestartet werden.';
+    $('intro-error').classList.remove('hidden');
+    return;
+  }
+  showCamError('');
+  showScreen('camera');
+  starting = false;
+  btn.disabled = false;
+  btn.textContent = 'Kamera starten';
+});
+
+$('btn-calib-start').addEventListener('click', () => {
+  if (cameraActive && modelReady) startCalibration();
+});
+$('calib-cancel').addEventListener('click', cancelToCamera);
+$('test-cancel').addEventListener('click', cancelToCamera);
+$('btn-test-recalib').addEventListener('click', () => { startCalibration(); });
+$('btn-test-primary').addEventListener('click', () => {
+  if (!lastTest) return;
+  startLive(lastTest.recommendZone ? 'zone' : 'point');
+});
+$('live-exit').addEventListener('click', cancelToCamera);
+$('btn-live-recalib').addEventListener('click', () => { startCalibration(); });
+$('btn-mode').addEventListener('click', () => {
+  liveMode = liveMode === 'zone' ? 'point' : 'zone';
+  applyLiveMode();
+});
+$('btn-trail').addEventListener('click', () => {
+  trailOn = !trailOn;
+  $('btn-trail').setAttribute('aria-pressed', String(trailOn));
+  drawTrail();
+});
+$('btn-heat').addEventListener('click', () => {
+  heatOn = !heatOn;
+  $('btn-heat').setAttribute('aria-pressed', String(heatOn));
+  drawHeat();
+});
+$('btn-save-heat').addEventListener('click', saveHeatmap);
+$('debug-close').addEventListener('click', () => toggleDebug(false));
+document.querySelectorAll('.debug-toggle').forEach(b => b.addEventListener('click', () => toggleDebug()));
+document.addEventListener('pointerdown', () => {
+  if (stream && (previewVideo.paused || detectorVideo.paused)) retryPlay();
+}, { passive: true });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && stream) retryPlay();
+});
+window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', () => setTimeout(onResize, 300));
+
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
+initZones();
+resizeLiveCanvases();
+setStatus();
+</script>
+</body>
+</html>

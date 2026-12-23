@@ -287,7 +287,7 @@
         <h1>Steuere den Bildschirm mit deinen Augen.</h1>
         <p>GAZE schätzt deinen Blickpunkt per Kamera. Alles läuft lokal in deinem Browser. Kein Bild wird gespeichert oder hochgeladen.</p>
         <ul class="facts">
-          <li><span class="dot"></span><span>9-Punkte-Kalibrierung am Handy</span></li>
+          <li><span class="dot"></span><span>25-Punkte-Kalibrierung mit Kopfbewegung</span></li>
           <li><span class="dot"></span><span>Test mit ehrlicher Abweichung in Pixeln</span></li>
           <li><span class="dot"></span><span>Live-Modus mit Blickpunkt, Spur und Heatmap</span></li>
         </ul>
@@ -312,7 +312,7 @@
       <div class="screen-footer" style="gap:8px;">
         <div style="display:flex;gap:8px;">
           <button id="btn-light" class="btn secondary" style="flex:1;min-height:46px;font-size:15px;">Bildschirmlicht: aus</button>
-          <button id="btn-headmove" class="btn secondary" style="flex:1;min-height:46px;font-size:15px;">Kopfbewegung: aus</button>
+          <button id="btn-headmove" class="btn secondary" style="flex:1;min-height:46px;font-size:15px;">Kopfbewegung: an</button>
         </div>
         <button id="btn-calib-start" class="btn primary" disabled>Kamera starten…</button>
       </div>
@@ -435,22 +435,32 @@ let model = null;
 let calibSize = null;
 let lastTest = null;
 let lightMode = false;
-let headMoveEnabled = false;
+let headMoveEnabled = true;
 let blinkThreshold = 0.45;
 const blinkThresholdSamples = [];
 let blinkCooldownUntil = 0;
 let lastBlinkAt = 0;
 let trainingData = [];
+let driftPoints = [];
 let modelIris = null;
 let modelFull = null;
 let preferredModelType = 'full';
 let patchCanvas = null, patchCtx = null;
 const PATCH_W = 16, PATCH_H = 8;
+const IRIS_DIM = 20; // 10 iris/head features + 10 curved terms
+const PATCH_WEIGHT = 0.05; // after scaling: patch pixels matter less than iris features
 
-const CALIB_POINTS = [
-  { x: 0.12, y: 0.16 }, { x: 0.50, y: 0.16 }, { x: 0.88, y: 0.16 },
-  { x: 0.12, y: 0.50 }, { x: 0.50, y: 0.50 }, { x: 0.88, y: 0.50 },
-  { x: 0.12, y: 0.84 }, { x: 0.50, y: 0.84 }, { x: 0.88, y: 0.84 }
+// 5x5 grid, 25 points, spread close to the screen edges.
+const CALIB_XS = [0.08, 0.29, 0.50, 0.71, 0.92];
+const CALIB_YS = [0.14, 0.32, 0.50, 0.68, 0.86];
+const CALIB_POINTS = [];
+for (const y of CALIB_YS) for (const x of CALIB_XS) CALIB_POINTS.push({ x, y });
+const HEAD_POSES = [
+  'Kopf leicht nach links neigen',
+  'Kopf leicht nach rechts neigen',
+  'Kopf leicht nach oben neigen',
+  'Kopf leicht nach unten neigen',
+  'Kopf leicht drehen'
 ];
 const TEST_POINTS = [
   { x: 0.20, y: 0.20 }, { x: 0.80, y: 0.20 }, { x: 0.50, y: 0.50 },
@@ -579,8 +589,15 @@ function extractIrisFeatures(lm, mat, aspect) {
   const open = (A.open + B.open) / 2;
 
   const iris10 = [h, v, hd, pitch, yaw, roll, ay, ax, h * yaw, v * pitch];
+  // Curved terms: the iris-to-screen mapping is not linear, mostly near the edges.
+  const curved = [
+    h * h, v * v, h * v, hd * hd,
+    yaw * yaw, pitch * pitch, yaw * pitch,
+    h * roll, v * roll, hd * yaw
+  ];
+  const iris = iris10.concat(curved);
   const raw = { h, v, hd, open, pitch, yaw, roll, ax, ay, tx, ty, tz, eyeA: A, eyeB: B };
-  return { iris10, raw };
+  return { iris, raw };
 }
 
 /* ------------------------------------------------------------------ */
@@ -731,7 +748,7 @@ function detectOnce(now) {
   // patch features (may be empty on failure)
   let patch = [];
   try { patch = extractPatchFeatures(lm, detectorVideo) || []; } catch (e) { patch = []; }
-  const features = iris.iris10.concat(patch).concat([1]);
+  const features = iris.iris.concat(patch).concat([1]);
   return Object.assign(base, { valid: true, features });
 }
 
@@ -1021,7 +1038,7 @@ async function loadModel() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Linear algebra / Ridge                                              */
+/* Kernel ridge regression                                             */
 /* ------------------------------------------------------------------ */
 function median(arr) {
   if (!arr.length) return 0;
@@ -1064,31 +1081,33 @@ function cleanOutliers(samples) {
   return kept;
 }
 
-function fitScaler(points) {
-  const d = points[0].features.length - 1;
+function fitScaler(featureRows) {
+  const d = featureRows[0].length - 1; // last entry is the constant bias
   const mean = new Array(d).fill(0), std = new Array(d).fill(0);
-  for (const p of points) for (let i = 0; i < d; i++) mean[i] += p.features[i];
-  for (let i = 0; i < d; i++) mean[i] /= points.length;
-  for (const p of points) {
-    for (let i = 0; i < d; i++) { const z = p.features[i] - mean[i]; std[i] += z * z; }
+  for (const f of featureRows) for (let i = 0; i < d; i++) mean[i] += f[i];
+  for (let i = 0; i < d; i++) mean[i] /= featureRows.length;
+  for (const f of featureRows) {
+    for (let i = 0; i < d; i++) { const z = f[i] - mean[i]; std[i] += z * z; }
   }
   for (let i = 0; i < d; i++) {
-    std[i] = Math.sqrt(std[i] / points.length);
+    std[i] = Math.sqrt(std[i] / featureRows.length);
     if (std[i] < 1e-8) std[i] = 1;
   }
   return { mean, std, d };
 }
 
-function standardize(features, sc) {
-  const out = new Array(sc.d + 1);
-  for (let i = 0; i < sc.d; i++) out[i] = (features[i] - sc.mean[i]) / sc.std[i];
-  out[sc.d] = 1; // bias
+function standardizeRow(features, sc) {
+  const out = new Float64Array(sc.d);
+  for (let i = 0; i < sc.d; i++) {
+    const w = i < IRIS_DIM ? 1 : PATCH_WEIGHT;
+    out[i] = w * (features[i] - sc.mean[i]) / sc.std[i];
+  }
   return out;
 }
 
-function solveLinear(A, b) {
-  const n = A.length;
-  const M = A.map((row, i) => row.concat([b[i]]));
+function solveTwo(Ain, b1, b2) {
+  const n = Ain.length;
+  const M = Ain.map((row, i) => { const r = Array.from(row); r.push(b1[i], b2[i]); return r; });
   for (let col = 0; col < n; col++) {
     let piv = col;
     for (let r = col + 1; r < n; r++) {
@@ -1096,76 +1115,172 @@ function solveLinear(A, b) {
     }
     if (Math.abs(M[piv][col]) < 1e-12) continue;
     if (piv !== col) { const t = M[col]; M[col] = M[piv]; M[piv] = t; }
-    const pv = M[col][col];
-    for (let j = col; j <= n; j++) M[col][j] /= pv;
+    const rowC = M[col];
+    const invPv = 1 / rowC[col];
+    for (let j = col; j <= n + 1; j++) rowC[j] *= invPv;
     for (let r = 0; r < n; r++) {
       if (r === col) continue;
-      const f = M[r][col];
-      if (f !== 0) for (let j = col; j <= n; j++) M[r][j] -= f * M[col][j];
+      const rowR = M[r];
+      const f = rowR[col];
+      if (f === 0) continue;
+      for (let j = col; j <= n + 1; j++) rowR[j] -= f * rowC[j];
     }
   }
-  return M.map(row => row[n]);
+  const x1 = new Array(n), x2 = new Array(n);
+  for (let i = 0; i < n; i++) { x1[i] = M[i][n]; x2[i] = M[i][n + 1]; }
+  return [x1, x2];
 }
 
-function fitRidge(points, sc, lambda) {
-  const n = sc.d + 1;
-  const XtX = Array.from({ length: n }, () => new Array(n).fill(0));
-  const XtyX = new Array(n).fill(0), XtyY = new Array(n).fill(0);
-  for (const p of points) {
-    const x = standardize(p.features, sc);
-    for (let i = 0; i < n; i++) {
-      XtyX[i] += x[i] * p.nx;
-      XtyY[i] += x[i] * p.ny;
-      for (let j = 0; j < n; j++) XtX[i][j] += x[i] * x[j];
+function hashKey(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+// Rows with the same screen point share a fold, so CV tests unseen positions.
+// Unique points are ordered by hash and dealt round-robin for equal fold sizes.
+function assignFolds(points, k) {
+  const keyOf = (p) => Math.round(p.nx * 10000) + ':' + Math.round(p.ny * 10000);
+  const keys = [...new Set(points.map(keyOf))].sort((a, b) => hashKey(a) - hashKey(b));
+  const map = new Map();
+  keys.forEach((key, i) => map.set(key, i % k));
+  return points.map(p => map.get(keyOf(p)));
+}
+
+// Dual (kernel) ridge regression with an unpenalised intercept.
+function fitKernelModel(points, sc, lambda) {
+  const m = points.length, d = sc.d;
+  const Z = points.map(p => standardizeRow(p.features, sc));
+  const zBar = new Float64Array(d);
+  for (const row of Z) for (let i = 0; i < d; i++) zBar[i] += row[i];
+  for (let i = 0; i < d; i++) zBar[i] /= m;
+  for (const row of Z) for (let i = 0; i < d; i++) row[i] -= zBar[i];
+
+  let yMeanX = 0, yMeanY = 0;
+  for (const p of points) { yMeanX += p.nx; yMeanY += p.ny; }
+  yMeanX /= m; yMeanY /= m;
+  const yx = points.map(p => p.nx - yMeanX);
+  const yy = points.map(p => p.ny - yMeanY);
+
+  const K = Array.from({ length: m }, () => new Float64Array(m));
+  for (let i = 0; i < m; i++) {
+    for (let j = i; j < m; j++) {
+      let s = 0;
+      const a = Z[i], b = Z[j];
+      for (let k = 0; k < d; k++) s += a[k] * b[k];
+      K[i][j] = s; K[j][i] = s;
     }
   }
-  for (let i = 0; i < sc.d; i++) XtX[i][i] += lambda; // bias is not penalized
-  const wX = solveLinear(XtX.map(r => r.slice()), XtyX);
-  const wY = solveLinear(XtX.map(r => r.slice()), XtyY);
-  return { wX, wY };
+  const M = K.map((row, i) => { const r = Array.from(row); r[i] += lambda; return r; });
+  const [alphaX, alphaY] = solveTwo(M, yx, yy);
+  return { scaler: sc, zBar, Z, alphaX, alphaY, yMeanX, yMeanY, lambda, n: m };
 }
 
-function predictWith(sc, wX, wY, features) {
-  const z = standardize(features, sc);
-  let nx = 0, ny = 0;
-  for (let i = 0; i < z.length; i++) { nx += z[i] * wX[i]; ny += z[i] * wY[i]; }
-  return { nx, ny };
+// 5-fold group cross-validation, scaler refit per fold, so the chosen lambda
+// reflects the error on unseen screen points. Fast enough for a phone.
+function trainModel(points, W, H) {
+  const lambdas = [0.003, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300];
+  const m = points.length;
+  const scAll = fitScaler(points.map(p => p.features));
+  const d = scAll.d;
+  const kFolds = Math.min(5, Math.max(2, m >> 1));
+  const folds = Array.from({ length: kFolds }, () => []);
+  const foldIds = assignFolds(points, kFolds);
+  points.forEach((p, i) => folds[foldIds[i]].push(i));
+  const sumErr = new Array(lambdas.length).fill(0);
+  let tested = 0;
+
+  for (let f = 0; f < kFolds; f++) {
+    const testIdx = folds[f];
+    if (!testIdx.length) continue;
+    const trainPts = [];
+    for (let g = 0; g < kFolds; g++) if (g !== f) for (const i of folds[g]) trainPts.push(points[i]);
+    if (trainPts.length < 3) continue;
+    const testPts = testIdx.map(i => points[i]);
+    const sc = fitScaler(trainPts.map(p => p.features));
+    const np = trainPts.length;
+
+    const Z = trainPts.map(p => standardizeRow(p.features, sc));
+    const zBar = new Float64Array(d);
+    for (const row of Z) for (let i = 0; i < d; i++) zBar[i] += row[i];
+    for (let i = 0; i < d; i++) zBar[i] /= np;
+    for (const row of Z) for (let i = 0; i < d; i++) row[i] -= zBar[i];
+
+    let yMeanX = 0, yMeanY = 0;
+    for (const p of trainPts) { yMeanX += p.nx; yMeanY += p.ny; }
+    yMeanX /= np; yMeanY /= np;
+    const yx = trainPts.map(p => p.nx - yMeanX);
+    const yy = trainPts.map(p => p.ny - yMeanY);
+
+    const K = Array.from({ length: np }, () => new Float64Array(np));
+    for (let i = 0; i < np; i++) {
+      for (let j = i; j < np; j++) {
+        let s = 0;
+        const a = Z[i], b = Z[j];
+        for (let q = 0; q < d; q++) s += a[q] * b[q];
+        K[i][j] = s; K[j][i] = s;
+      }
+    }
+    const Kt = testPts.map(p => {
+      const row = new Float64Array(np);
+      const zt = standardizeRow(p.features, sc);
+      for (let i = 0; i < d; i++) zt[i] -= zBar[i];
+      for (let j = 0; j < np; j++) {
+        let s = 0;
+        const b = Z[j];
+        for (let q = 0; q < d; q++) s += zt[q] * b[q];
+        row[j] = s;
+      }
+      return row;
+    });
+
+    for (let li = 0; li < lambdas.length; li++) {
+      const lam = lambdas[li];
+      const M = K.map((row, i) => { const r = Array.from(row); r[i] += lam; return r; });
+      const [alphaX, alphaY] = solveTwo(M, yx, yy);
+      let err = 0;
+      for (let ti = 0; ti < testPts.length; ti++) {
+        const kt = Kt[ti];
+        let px = 0, py = 0;
+        for (let j = 0; j < np; j++) { px += kt[j] * alphaX[j]; py += kt[j] * alphaY[j]; }
+        const nx = yMeanX + px, ny = yMeanY + py;
+        err += Math.hypot((nx - testPts[ti].nx) * W, (ny - testPts[ti].ny) * H);
+      }
+      sumErr[li] += err;
+    }
+    tested += testPts.length;
+  }
+
+  let bestIdx = lambdas.indexOf(1);
+  if (tested > 0) {
+    for (let li = 1; li < lambdas.length; li++) if (sumErr[li] < sumErr[bestIdx]) bestIdx = li;
+  }
+  const cvPx = tested > 0 ? sumErr[bestIdx] / tested : Infinity;
+  const mdl = fitKernelModel(points, scAll, lambdas[bestIdx]);
+  mdl.cvPx = cvPx;
+  return mdl;
+}
+
+function predictWith(mdl, features) {
+  if (!mdl) return { nx: 0.5, ny: 0.5 };
+  const sc = mdl.scaler;
+  const z = standardizeRow(features, sc);
+  for (let i = 0; i < sc.d; i++) z[i] -= mdl.zBar[i];
+  let sx = 0, sy = 0;
+  for (let j = 0; j < mdl.n; j++) {
+    const row = mdl.Z[j];
+    let k = 0;
+    for (let i = 0; i < sc.d; i++) k += z[i] * row[i];
+    sx += mdl.alphaX[j] * k;
+    sy += mdl.alphaY[j] * k;
+  }
+  return { nx: mdl.yMeanX + sx, ny: mdl.yMeanY + sy };
 }
 
 function predict(features) {
   if (!model) return { nx: 0.5, ny: 0.5 };
   const f = (preferredModelType === 'iris') ? irisFeaturesFromFull(features) : features;
-  return predictWith(model.scaler, model.wX, model.wY, f);
-}
-
-function trainModel(points, W, H) {
-  const lambdas = [0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000];
-  const n = points.length;
-  let best = { lambda: 1, looPx: Infinity };
-
-  for (const lam of lambdas) {
-    let err = 0, cnt = 0;
-    for (let hold = 0; hold < n; hold++) {
-      const train = [];
-      for (let i = 0; i < n; i++) if (i !== hold) train.push(points[i]);
-      const sc = fitScaler(train);
-      const w = fitRidge(train, sc, lam);
-      const pr = predictWith(sc, w.wX, w.wY, points[hold].features);
-      const dx = (pr.nx - points[hold].nx) * W;
-      const dy = (pr.ny - points[hold].ny) * H;
-      err += Math.hypot(dx, dy);
-      cnt++;
-    }
-    const loo = err / cnt;
-    if (loo < best.looPx) best = { lambda: lam, looPx: loo };
-  }
-
-  const scaler = fitScaler(points);
-  const w = fitRidge(points, scaler, best.lambda);
-  return {
-    scaler, wX: w.wX, wY: w.wY,
-    lambda: best.lambda, looPx: best.looPx, n
-  };
+  return predictWith(model, f);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1232,23 +1347,24 @@ function calibrateFailed(msg) {
   showCamError(msg);
 }
 
-async function collectCalibRound(token, points, statusText) {
+async function collectCalibRound(token, points, statusFor) {
   const roundData = [];
+  const statusAt = (i) => (typeof statusFor === 'function' ? statusFor(i) : statusFor);
   for (let i = 0; i < points.length; i++) {
     if (token !== flowToken) return null;
     showTarget('calib-point', points[i]);
     $('calib-count').textContent = `Punkt ${i + 1} von ${points.length}`;
-    $('calib-status').textContent = statusText;
+    $('calib-status').textContent = statusAt(i);
     $('calib-bar').style.width = (i / points.length * 100) + '%';
 
-    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    let samples = await collectSamples(token, { settle: 550, need: 20, timeout: 3000 });
     if (samples === null) return null;
-    if (samples.length < 20) {
+    if (samples.length < 14) {
       $('calib-status').textContent = 'Nochmal – ruhig auf den Punkt schauen';
-      samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+      samples = await collectSamples(token, { settle: 550, need: 20, timeout: 3000 });
       if (samples === null) return null;
     }
-    if (samples.length < 10) {
+    if (samples.length < 8) {
       return 'fail';
     }
     const cleaned = cleanOutliers(samples);
@@ -1258,22 +1374,25 @@ async function collectCalibRound(token, points, statusText) {
   return roundData;
 }
 
-function looErrorsFor(data, W, H, lambda) {
-  const lam = lambda || 1;
+function looErrorsFor(data, W, H) {
+  let lam = 1;
+  try { lam = trainModel(data, W, H).lambda; } catch (e) {}
   return data.map((p, i) => {
     const train = data.filter((_, j) => j !== i);
-    if (train.length < 2) return 0;
-    const sc = fitScaler(train.map(q => ({ features: q.features })));
-    const w = fitRidge(train.map(q => ({ features: q.features, nx: q.nx, ny: q.ny })), sc, lam);
-    const pr = predictWith(sc, w.wX, w.wY, p.features);
-    return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
+    if (train.length < 3) return 0;
+    try {
+      const sc = fitScaler(train.map(q => q.features));
+      const mdl = fitKernelModel(train, sc, lam);
+      const pr = predictWith(mdl, p.features);
+      return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
+    } catch (e) { return 0; }
   });
 }
 
 async function repeatBadPoints(token, data, points) {
   const W = window.innerWidth, H = window.innerHeight;
   let errs = [];
-  try { errs = looErrorsFor(data, W, H, 1); } catch (e) { return data; }
+  try { errs = looErrorsFor(data, W, H); } catch (e) { return data; }
   if (!errs.length) return data;
   const med = median(errs);
   const threshold = Math.max(90, med * 2);
@@ -1284,17 +1403,16 @@ async function repeatBadPoints(token, data, points) {
     showTarget('calib-point', pt);
     $('calib-count').textContent = 'Punkt wiederholen';
     $('calib-status').textContent = 'Schlechter Punkt – nochmal';
-    let samples = await collectSamples(token, { settle: 600, need: 30, timeout: 3000 });
+    let samples = await collectSamples(token, { settle: 550, need: 20, timeout: 3000 });
     if (samples === null) return null;
-    if (samples.length < 10) continue;
+    if (samples.length < 8) continue;
     data[i] = { features: meanVec(cleanOutliers(samples)), nx: pt.x, ny: pt.y };
   }
   return data;
 }
 
 function irisFeaturesFromFull(full) {
-  const last = full[full.length - 1];
-  return full.slice(0, 10).concat([last]);
+  return full.slice(0, IRIS_DIM).concat([full[full.length - 1]]);
 }
 
 async function startCalibration() {
@@ -1323,10 +1441,11 @@ async function startCalibration() {
   if (data === null) return;
 
   if (headMoveEnabled) {
+    $('calib-count').textContent = 'Runde 2 von 2';
     $('calib-status').textContent = 'Zweite Runde: Kopf leicht bewegen';
-    await wait(600);
+    await wait(900);
     if (token !== flowToken) return;
-    const data2 = await collectCalibRound(token, pts, 'Kopf leicht bewegen, auf Punkt schauen');
+    const data2 = await collectCalibRound(token, pts, (i) => HEAD_POSES[(i + Math.floor(i / 5)) % HEAD_POSES.length] + ' · Blick auf den Punkt');
     if (data2 === null) return;
     if (data2 !== 'fail') {
       data = data.concat(data2);
@@ -1340,6 +1459,7 @@ async function startCalibration() {
   await wait(40);
   const W = window.innerWidth, H = window.innerHeight;
   trainingData = data.slice();
+  driftPoints = [];
   modelIris = trainModel(trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny })), W, H);
   modelFull = trainModel(trainingData, W, H);
   preferredModelType = 'full';
@@ -1376,11 +1496,8 @@ async function startTest() {
     const samples = await collectSamples(token, { settle: 600, need: 30, timeout: 2500 });
     if (samples === null) return;
     if (samples.length < 5) { errsIris.push(NaN); errsFull.push(NaN); continue; }
-    const predsIris = samples.map(f => {
-      const irisF = f.slice(0, 10).concat([f[f.length - 1]]);
-      return predictWith(modelIris.scaler, modelIris.wX, modelIris.wY, irisF);
-    });
-    const predsFull = samples.map(f => predictWith(modelFull.scaler, modelFull.wX, modelFull.wY, f));
+    const predsIris = samples.map(f => predictWith(modelIris, irisFeaturesFromFull(f)));
+    const predsFull = samples.map(f => predictWith(modelFull, f));
     const pxI = median(predsIris.map(p => p.nx * window.innerWidth));
     const pyI = median(predsIris.map(p => p.ny * window.innerHeight));
     const pxF = median(predsFull.map(p => p.nx * window.innerWidth));
@@ -1540,6 +1657,40 @@ function handleZones(nx, ny, now) {
   }
 }
 
+/* ---------- Drift correction: a tap is ground truth for the current gaze ---------- */
+function addDriftCorrection(features, targetNx, targetNy) {
+  const pr = predict(features);
+  const px = clamp(pr.nx, 0, 1), py = clamp(pr.ny, 0, 1);
+  const tx = clamp(targetNx, 0, 1), ty = clamp(targetNy, 0, 1);
+  const r = { cx: px, cy: py, rx: tx - px, ry: ty - py, at: performance.now() };
+  driftPoints.push(r);
+  if (driftPoints.length > 16) driftPoints.shift();
+  return { rx: r.rx, ry: r.ry };
+}
+
+function applyDrift(nx, ny) {
+  if (!driftPoints.length) return { nx, ny };
+  const W = window.innerWidth, H = window.innerHeight;
+  const sigma = Math.hypot(W, H) * 0.16;
+  const twoSigma2 = 2 * sigma * sigma;
+  let sw = 0, sx = 0, sy = 0;
+  for (const d of driftPoints) {
+    const dx = (nx - d.cx) * W, dy = (ny - d.cy) * H;
+    const w = Math.exp(-(dx * dx + dy * dy) / twoSigma2);
+    if (w < 0.01) continue;
+    sw += w; sx += w * d.rx; sy += w * d.ry;
+  }
+  if (sw < 1e-6) return { nx, ny };
+  // Local correction: full strength at the tap, fading with distance.
+  const denom = Math.max(1, sw);
+  return { nx: nx + sx / denom, ny: ny + sy / denom };
+}
+
+function predictGaze(features) {
+  const pr = predict(features);
+  return applyDrift(pr.nx, pr.ny);
+}
+
 function handleLiveFrame(det, now) {
   const hint = $('live-hint');
   const showHint = (t) => { hint.textContent = t; hint.classList.remove('hidden'); };
@@ -1556,7 +1707,7 @@ function handleLiveFrame(det, now) {
   hint.classList.add('hidden');
 
   const W = window.innerWidth, H = window.innerHeight;
-  const pr = predict(det.features);
+  const pr = predictGaze(det.features);
   const nx = clamp(pr.nx, 0, 1), ny = clamp(pr.ny, 0, 1);
   if (liveMode === 'zone') { handleZones(nx, ny, now); return; }
 
@@ -1614,6 +1765,7 @@ function startLive(mode) {
   resizeLiveCanvases();
   applyLiveMode();
   $('live-hint').classList.add('hidden');
+  showToast('Tippe auf die Stelle, die du ansiehst, um die Drift zu korrigieren');
 }
 
 function retrainModels() {
@@ -1626,10 +1778,13 @@ function retrainModels() {
 }
 
 function addTrainingPoint(nx, ny) {
-  if (!lastDet || !lastDet.valid || !lastDet.features) return false;
-  trainingData.push({ features: lastDet.features.slice(), nx: clamp(nx, 0, 1), ny: clamp(ny, 0, 1) });
+  if (!lastDet || !lastDet.valid || !lastDet.features) return null;
+  const features = lastDet.features.slice();
+  const tx = clamp(nx, 0, 1), ty = clamp(ny, 0, 1);
+  trainingData.push({ features, nx: tx, ny: ty });
   try { retrainModels(); } catch (e) { lastError = 'Retrain: ' + ((e && e.message) || e); }
-  return true;
+  // Store what the retrained model still misses at this spot as a local drift correction.
+  try { return addDriftCorrection(features, tx, ty); } catch (e) { return { rx: 0, ry: 0 }; }
 }
 
 function saveHeatmap() {
@@ -1735,7 +1890,8 @@ function updateDebug() {
 
   if (model) {
     lines.push('');
-    lines.push(`MODELL  λ=${model.lambda} · LOO ${Math.round(model.looPx)} px · ${model.n} Punkte`);
+    lines.push(`MODELL  λ=${model.lambda} · CV ${Math.round(model.cvPx)} px · ${model.n} Punkte`);
+    lines.push(`DRIFT   ${driftPoints.length} Korrekturpunkte`);
     if (lastDet.valid) {
       const pr = predict(lastDet.features);
       lines.push(` VORHERSAGE nx ${pr.nx.toFixed(3)}  ny ${pr.ny.toFixed(3)}`);
@@ -1871,11 +2027,15 @@ document.addEventListener('pointerdown', () => {
 document.addEventListener('pointerdown', (e) => {
   if (state !== 'live') return;
   const t = e.target;
-  if (t && (t.tagName === 'BUTTON' || t.closest('button'))) return;
+  if (t && (t.tagName === 'BUTTON' || t.closest('button') || t.closest('#debug-panel') || t.closest('#toast'))) return;
   if (!lastDet || !lastDet.valid) { showToast('Kein Gesicht erkannt'); return; }
   const nx = e.clientX / window.innerWidth;
   const ny = e.clientY / window.innerHeight;
-  if (addTrainingPoint(nx, ny)) showToast('Trainingspunkt hinzugefügt');
+  const fixed = addTrainingPoint(nx, ny);
+  if (fixed) {
+    const restPx = Math.hypot(fixed.rx * window.innerWidth, fixed.ry * window.innerHeight);
+    showToast(restPx > 2 ? `Drift korrigiert · Rest ${Math.round(restPx)} px` : 'Drift korrigiert');
+  }
 }, { passive: true });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && stream) retryPlay();

@@ -447,8 +447,10 @@ let modelFull = null;
 let preferredModelType = 'full';
 let patchCanvas = null, patchCtx = null;
 const PATCH_W = 16, PATCH_H = 8;
+const PATCH_COVER_X = 1.2, PATCH_COVER_Y = 0.6; // crop around the eye, in eye widths
 const IRIS_DIM = 20; // 10 iris/head features + 10 curved terms
-const PATCH_WEIGHT = 0.05; // after scaling: patch pixels matter less than iris features
+const PATCH_PCA_K = 2; // eye-patch pixels are reduced to 2 principal components
+const PATCH_WEIGHT = 0.5; // weight of the PCA components after scaling
 
 // 5x5 grid, 25 points, spread close to the screen edges.
 const CALIB_XS = [0.08, 0.29, 0.50, 0.71, 0.92];
@@ -629,8 +631,8 @@ function sampleEyePatch(video, lm, outerIdx, innerIdx, patchW, patchH) {
   const eyeW = Math.hypot(dx, dy) || 1;
   const angle = Math.atan2(dy, dx);
   const cosA = Math.cos(-angle), sinA = Math.sin(-angle);
-  const scaleX = eyeW / patchW * 2.4;
-  const scaleY = eyeW / patchH * 1.5;
+  const scaleX = eyeW / patchW * PATCH_COVER_X;
+  const scaleY = eyeW / patchH * PATCH_COVER_Y;
   const out = new Float32Array(patchW * patchH);
   for (let py = 0; py < patchH; py++) {
     for (let px = 0; px < patchW; px++) {
@@ -1081,26 +1083,100 @@ function cleanOutliers(samples) {
   return kept;
 }
 
-function fitScaler(featureRows) {
-  const d = featureRows[0].length - 1; // last entry is the constant bias
-  const mean = new Array(d).fill(0), std = new Array(d).fill(0);
-  for (const f of featureRows) for (let i = 0; i < d; i++) mean[i] += f[i];
-  for (let i = 0; i < d; i++) mean[i] /= featureRows.length;
+// Feature space for one model: standardisation stats and, for the full model,
+// a PCA that reduces the 256 patch pixels to PATCH_PCA_K components. Each
+// component is whitened (unit variance) and then weighted. The PCA is fit on
+// the given rows only, so cross-validation stays honest.
+function fitSpace(featureRows) {
+  const rawDim = featureRows[0].length - 1; // last entry is the constant bias
+  const mean = new Array(rawDim).fill(0), std = new Array(rawDim).fill(0);
+  for (const f of featureRows) for (let i = 0; i < rawDim; i++) mean[i] += f[i];
+  for (let i = 0; i < rawDim; i++) mean[i] /= featureRows.length;
   for (const f of featureRows) {
-    for (let i = 0; i < d; i++) { const z = f[i] - mean[i]; std[i] += z * z; }
+    for (let i = 0; i < rawDim; i++) { const z = f[i] - mean[i]; std[i] += z * z; }
   }
-  for (let i = 0; i < d; i++) {
+  for (let i = 0; i < rawDim; i++) {
     std[i] = Math.sqrt(std[i] / featureRows.length);
     if (std[i] < 1e-8) std[i] = 1;
   }
-  return { mean, std, d };
+  const space = { rawDim, mean, std, outDim: IRIS_DIM, basis: null, scales: null };
+  if (rawDim <= IRIS_DIM) return space;
+
+  const D = rawDim - IRIS_DIM, n = featureRows.length;
+  const k = Math.min(PATCH_PCA_K, D, Math.max(1, n - 1));
+  const P = featureRows.map(f => {
+    const row = new Float64Array(D);
+    for (let j = 0; j < D; j++) row[j] = (f[IRIS_DIM + j] - mean[IRIS_DIM + j]) / std[IRIS_DIM + j];
+    return row;
+  });
+  // PCA through the n x n Gram matrix: cheap because n is small (25-100 points).
+  const G = Array.from({ length: n }, () => new Float64Array(n));
+  for (let i = 0; i < n; i++) {
+    for (let j = i; j < n; j++) {
+      let s = 0;
+      const a = P[i], b = P[j];
+      for (let q = 0; q < D; q++) s += a[q] * b[q];
+      G[i][j] = s; G[j][i] = s;
+    }
+  }
+  const basis = [], scales = [];
+  for (let c = 0; c < k; c++) {
+    let u = new Float64Array(n);
+    for (let i = 0; i < n; i++) u[i] = Math.sin((i + 1) * (c + 1) * 1.7) + 0.05;
+    let norm = 0; for (let i = 0; i < n; i++) norm += u[i] * u[i];
+    norm = Math.sqrt(norm) || 1; for (let i = 0; i < n; i++) u[i] /= norm;
+    let mu = 0, ok = true;
+    for (let it = 0; it < 60; it++) {
+      const w = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        let s = 0; const gi = G[i];
+        for (let j = 0; j < n; j++) s += gi[j] * u[j];
+        w[i] = s;
+      }
+      let wn = 0; for (let i = 0; i < n; i++) wn += w[i] * w[i];
+      wn = Math.sqrt(wn);
+      if (wn < 1e-12) { ok = false; break; }
+      mu = wn;
+      for (let i = 0; i < n; i++) u[i] = w[i] / wn;
+    }
+    if (!ok || mu < 1e-10) break;
+    let idx = 0; for (let i = 1; i < n; i++) if (Math.abs(u[i]) > Math.abs(u[idx])) idx = i;
+    if (u[idx] < 0) for (let i = 0; i < n; i++) u[i] = -u[i];
+    // White score = (z . v) / sqrt(lambda), with v = P^T u / sqrt(mu) and lambda = mu / n.
+    const v = new Float64Array(D), rmu = Math.sqrt(mu);
+    for (let i = 0; i < n; i++) {
+      const pi = P[i], ui = u[i];
+      if (ui === 0) continue;
+      for (let j = 0; j < D; j++) v[j] += pi[j] * ui;
+    }
+    for (let j = 0; j < D; j++) v[j] /= rmu;
+    basis.push(v);
+    scales.push(Math.sqrt(n / mu));
+    for (let i = 0; i < n; i++) {
+      const gi = G[i], ui = u[i];
+      if (ui === 0) continue;
+      for (let j = 0; j < n; j++) gi[j] -= mu * ui * u[j];
+    }
+  }
+  space.basis = basis;
+  space.scales = scales;
+  space.outDim = IRIS_DIM + basis.length;
+  return space;
 }
 
-function standardizeRow(features, sc) {
-  const out = new Float64Array(sc.d);
-  for (let i = 0; i < sc.d; i++) {
-    const w = i < IRIS_DIM ? 1 : PATCH_WEIGHT;
-    out[i] = w * (features[i] - sc.mean[i]) / sc.std[i];
+function transformRow(features, space) {
+  const out = new Float64Array(space.outDim);
+  for (let i = 0; i < IRIS_DIM; i++) out[i] = (features[i] - space.mean[i]) / space.std[i];
+  const basis = space.basis;
+  if (!basis) return out;
+  const D = space.rawDim - IRIS_DIM;
+  const z = new Float64Array(D);
+  for (let j = 0; j < D; j++) z[j] = (features[IRIS_DIM + j] - space.mean[IRIS_DIM + j]) / space.std[IRIS_DIM + j];
+  for (let c = 0; c < basis.length; c++) {
+    const v = basis[c];
+    let s = 0;
+    for (let j = 0; j < D; j++) s += z[j] * v[j];
+    out[IRIS_DIM + c] = PATCH_WEIGHT * s * space.scales[c];
   }
   return out;
 }
@@ -1148,9 +1224,9 @@ function assignFolds(points, k) {
 }
 
 // Dual (kernel) ridge regression with an unpenalised intercept.
-function fitKernelModel(points, sc, lambda) {
-  const m = points.length, d = sc.d;
-  const Z = points.map(p => standardizeRow(p.features, sc));
+function fitKernelModel(points, space, lambda) {
+  const m = points.length, d = space.outDim;
+  const Z = points.map(p => transformRow(p.features, space));
   const zBar = new Float64Array(d);
   for (const row of Z) for (let i = 0; i < d; i++) zBar[i] += row[i];
   for (let i = 0; i < d; i++) zBar[i] /= m;
@@ -1173,16 +1249,14 @@ function fitKernelModel(points, sc, lambda) {
   }
   const M = K.map((row, i) => { const r = Array.from(row); r[i] += lambda; return r; });
   const [alphaX, alphaY] = solveTwo(M, yx, yy);
-  return { scaler: sc, zBar, Z, alphaX, alphaY, yMeanX, yMeanY, lambda, n: m };
+  return { space, zBar, Z, alphaX, alphaY, yMeanX, yMeanY, lambda, n: m };
 }
 
-// 5-fold group cross-validation, scaler refit per fold, so the chosen lambda
-// reflects the error on unseen screen points. Fast enough for a phone.
+// 5-fold group cross-validation, standardisation and patch PCA refit per fold,
+// so the chosen lambda reflects the error on unseen screen points.
 function trainModel(points, W, H) {
   const lambdas = [0.003, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300];
   const m = points.length;
-  const scAll = fitScaler(points.map(p => p.features));
-  const d = scAll.d;
   const kFolds = Math.min(5, Math.max(2, m >> 1));
   const folds = Array.from({ length: kFolds }, () => []);
   const foldIds = assignFolds(points, kFolds);
@@ -1197,10 +1271,11 @@ function trainModel(points, W, H) {
     for (let g = 0; g < kFolds; g++) if (g !== f) for (const i of folds[g]) trainPts.push(points[i]);
     if (trainPts.length < 3) continue;
     const testPts = testIdx.map(i => points[i]);
-    const sc = fitScaler(trainPts.map(p => p.features));
     const np = trainPts.length;
+    const space = fitSpace(trainPts.map(p => p.features));
+    const d = space.outDim;
 
-    const Z = trainPts.map(p => standardizeRow(p.features, sc));
+    const Z = trainPts.map(p => transformRow(p.features, space));
     const zBar = new Float64Array(d);
     for (const row of Z) for (let i = 0; i < d; i++) zBar[i] += row[i];
     for (let i = 0; i < d; i++) zBar[i] /= np;
@@ -1223,7 +1298,7 @@ function trainModel(points, W, H) {
     }
     const Kt = testPts.map(p => {
       const row = new Float64Array(np);
-      const zt = standardizeRow(p.features, sc);
+      const zt = transformRow(p.features, space);
       for (let i = 0; i < d; i++) zt[i] -= zBar[i];
       for (let j = 0; j < np; j++) {
         let s = 0;
@@ -1256,21 +1331,23 @@ function trainModel(points, W, H) {
     for (let li = 1; li < lambdas.length; li++) if (sumErr[li] < sumErr[bestIdx]) bestIdx = li;
   }
   const cvPx = tested > 0 ? sumErr[bestIdx] / tested : Infinity;
-  const mdl = fitKernelModel(points, scAll, lambdas[bestIdx]);
+  const spaceAll = fitSpace(points.map(p => p.features));
+  const mdl = fitKernelModel(points, spaceAll, lambdas[bestIdx]);
   mdl.cvPx = cvPx;
   return mdl;
 }
 
 function predictWith(mdl, features) {
   if (!mdl) return { nx: 0.5, ny: 0.5 };
-  const sc = mdl.scaler;
-  const z = standardizeRow(features, sc);
-  for (let i = 0; i < sc.d; i++) z[i] -= mdl.zBar[i];
+  const space = mdl.space;
+  const z = transformRow(features, space);
+  const d = space.outDim;
+  for (let i = 0; i < d; i++) z[i] -= mdl.zBar[i];
   let sx = 0, sy = 0;
   for (let j = 0; j < mdl.n; j++) {
     const row = mdl.Z[j];
     let k = 0;
-    for (let i = 0; i < sc.d; i++) k += z[i] * row[i];
+    for (let i = 0; i < d; i++) k += z[i] * row[i];
     sx += mdl.alphaX[j] * k;
     sy += mdl.alphaY[j] * k;
   }
@@ -1381,8 +1458,8 @@ function looErrorsFor(data, W, H) {
     const train = data.filter((_, j) => j !== i);
     if (train.length < 3) return 0;
     try {
-      const sc = fitScaler(train.map(q => q.features));
-      const mdl = fitKernelModel(train, sc, lam);
+      const space = fitSpace(train.map(q => q.features));
+      const mdl = fitKernelModel(train, space, lam);
       const pr = predictWith(mdl, p.features);
       return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
     } catch (e) { return 0; }

@@ -13,9 +13,9 @@ jobs:
       - name: Rebuild index.html from parts
         run: |
           set -euo pipefail
-          cat _gaze.b64.1 _gaze.b64.2 _gaze.b64.3 _gaze.b64.4 > _gaze.b64
+          cat _gaze.b64.1 _gaze.b64.2 _gaze.b64.3 _gaze.b64.4 | grep -v '^#' | tr -d '\n\r ' > _gaze.b64
           base64 -d _gaze.b64 | gunzip > index.html
-          rm -f _gaze.b64 _gaze.b64.1 _gaze.b64.2 _gaze.b64.3 _gaze.b64.4 .github/workflows/assemble.yml
+          rm -f _gaze.b64 _gaze.b64.1 _gaze.b64.2 _gaze.b64.3 _gaze.b64.4 _t.txt .github/workflows/assemble.yml
       - name: Commit and push
         run: |
           set -euo pipefail

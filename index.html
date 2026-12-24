@@ -443,12 +443,23 @@ let lastBlinkAt = 0;
 let trainingData = [];
 let driftPoints = [];
 let modelIris = null;
+let modelOpen = null;
 let modelFull = null;
-let preferredModelType = 'full';
+let modelFullOpen = null;
+let preferredModelType = 'fullOpen';
+const MODEL_TYPES = ['iris', 'open', 'full', 'fullOpen'];
+const MODEL_LABELS = {
+  iris: 'Nur Iris',
+  open: 'Iris + Augenöffnung',
+  full: 'Iris + Augenausschnitte',
+  fullOpen: 'Iris + Augenöffnung + Augenausschnitte'
+};
 let patchCanvas = null, patchCtx = null;
 const PATCH_W = 16, PATCH_H = 8;
 const PATCH_COVER_X = 1.2, PATCH_COVER_Y = 0.6; // crop around the eye, in eye widths
 const IRIS_DIM = 20; // 10 iris/head features + 10 curved terms
+const OPEN_DIM = 1; // measured eye opening (lid gap / eye width)
+const IRIS_OPEN_DIM = IRIS_DIM + OPEN_DIM; // base features before the patch block
 const PATCH_PCA_K = 2; // eye-patch pixels are reduced to 2 principal components
 const PATCH_WEIGHT = 0.5; // weight of the PCA components after scaling
 
@@ -750,7 +761,7 @@ function detectOnce(now) {
   // patch features (may be empty on failure)
   let patch = [];
   try { patch = extractPatchFeatures(lm, detectorVideo) || []; } catch (e) { patch = []; }
-  const features = iris.iris.concat(patch).concat([1]);
+  const features = iris.iris.concat([iris.raw.open]).concat(patch).concat([1]);
   return Object.assign(base, { valid: true, features });
 }
 
@@ -1083,11 +1094,12 @@ function cleanOutliers(samples) {
   return kept;
 }
 
-// Feature space for one model: standardisation stats and, for the full model,
-// a PCA that reduces the 256 patch pixels to PATCH_PCA_K components. Each
-// component is whitened (unit variance) and then weighted. The PCA is fit on
-// the given rows only, so cross-validation stays honest.
-function fitSpace(featureRows) {
+// Feature space for one model: standardisation stats and, for models with eye
+// patches, a PCA that reduces the 256 patch pixels to PATCH_PCA_K components.
+// Each component is whitened (unit variance) and then weighted. The PCA is fit
+// on the given rows only, so cross-validation stays honest. baseDim is the
+// number of non-patch features at the start of each row; the patch block follows.
+function fitSpace(featureRows, baseDim) {
   const rawDim = featureRows[0].length - 1; // last entry is the constant bias
   const mean = new Array(rawDim).fill(0), std = new Array(rawDim).fill(0);
   for (const f of featureRows) for (let i = 0; i < rawDim; i++) mean[i] += f[i];
@@ -1099,14 +1111,14 @@ function fitSpace(featureRows) {
     std[i] = Math.sqrt(std[i] / featureRows.length);
     if (std[i] < 1e-8) std[i] = 1;
   }
-  const space = { rawDim, mean, std, outDim: IRIS_DIM, basis: null, scales: null };
-  if (rawDim <= IRIS_DIM) return space;
+  const space = { rawDim, baseDim, mean, std, outDim: baseDim, basis: null, scales: null };
+  if (rawDim <= baseDim) return space;
 
-  const D = rawDim - IRIS_DIM, n = featureRows.length;
+  const D = rawDim - baseDim, n = featureRows.length;
   const k = Math.min(PATCH_PCA_K, D, Math.max(1, n - 1));
   const P = featureRows.map(f => {
     const row = new Float64Array(D);
-    for (let j = 0; j < D; j++) row[j] = (f[IRIS_DIM + j] - mean[IRIS_DIM + j]) / std[IRIS_DIM + j];
+    for (let j = 0; j < D; j++) row[j] = (f[baseDim + j] - mean[baseDim + j]) / std[baseDim + j];
     return row;
   });
   // PCA through the n x n Gram matrix: cheap because n is small (25-100 points).
@@ -1160,23 +1172,24 @@ function fitSpace(featureRows) {
   }
   space.basis = basis;
   space.scales = scales;
-  space.outDim = IRIS_DIM + basis.length;
+  space.outDim = baseDim + basis.length;
   return space;
 }
 
 function transformRow(features, space) {
   const out = new Float64Array(space.outDim);
-  for (let i = 0; i < IRIS_DIM; i++) out[i] = (features[i] - space.mean[i]) / space.std[i];
+  const baseDim = space.baseDim;
+  for (let i = 0; i < baseDim; i++) out[i] = (features[i] - space.mean[i]) / space.std[i];
   const basis = space.basis;
   if (!basis) return out;
-  const D = space.rawDim - IRIS_DIM;
+  const D = space.rawDim - baseDim;
   const z = new Float64Array(D);
-  for (let j = 0; j < D; j++) z[j] = (features[IRIS_DIM + j] - space.mean[IRIS_DIM + j]) / space.std[IRIS_DIM + j];
+  for (let j = 0; j < D; j++) z[j] = (features[baseDim + j] - space.mean[baseDim + j]) / space.std[baseDim + j];
   for (let c = 0; c < basis.length; c++) {
     const v = basis[c];
     let s = 0;
     for (let j = 0; j < D; j++) s += z[j] * v[j];
-    out[IRIS_DIM + c] = PATCH_WEIGHT * s * space.scales[c];
+    out[baseDim + c] = PATCH_WEIGHT * s * space.scales[c];
   }
   return out;
 }
@@ -1253,8 +1266,9 @@ function fitKernelModel(points, space, lambda) {
 }
 
 // 5-fold group cross-validation, standardisation and patch PCA refit per fold,
-// so the chosen lambda reflects the error on unseen screen points.
-function trainModel(points, W, H) {
+// so the chosen lambda reflects the error on unseen screen points. baseDim is
+// the number of non-patch features at the start of each row.
+function trainModel(points, W, H, baseDim) {
   const lambdas = [0.003, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300];
   const m = points.length;
   const kFolds = Math.min(5, Math.max(2, m >> 1));
@@ -1272,7 +1286,7 @@ function trainModel(points, W, H) {
     if (trainPts.length < 3) continue;
     const testPts = testIdx.map(i => points[i]);
     const np = trainPts.length;
-    const space = fitSpace(trainPts.map(p => p.features));
+    const space = fitSpace(trainPts.map(p => p.features), baseDim);
     const d = space.outDim;
 
     const Z = trainPts.map(p => transformRow(p.features, space));
@@ -1331,7 +1345,7 @@ function trainModel(points, W, H) {
     for (let li = 1; li < lambdas.length; li++) if (sumErr[li] < sumErr[bestIdx]) bestIdx = li;
   }
   const cvPx = tested > 0 ? sumErr[bestIdx] / tested : Infinity;
-  const spaceAll = fitSpace(points.map(p => p.features));
+  const spaceAll = fitSpace(points.map(p => p.features), baseDim);
   const mdl = fitKernelModel(points, spaceAll, lambdas[bestIdx]);
   mdl.cvPx = cvPx;
   return mdl;
@@ -1354,10 +1368,25 @@ function predictWith(mdl, features) {
   return { nx: mdl.yMeanX + sx, ny: mdl.yMeanY + sy };
 }
 
+function modelForType(type) {
+  if (type === 'iris') return modelIris;
+  if (type === 'open') return modelOpen;
+  if (type === 'full') return modelFull;
+  return modelFullOpen;
+}
+
+// Rows from detectOnce are [iris 20, opening 1, patch 256, bias]. Each model
+// type takes the part of that row it was trained on.
+function modelFeatures(type, full) {
+  if (type === 'iris') return irisFeaturesFromFull(full);
+  if (type === 'open') return irisOpenFeaturesFromFull(full);
+  if (type === 'full') return patchFeaturesFromFull(full);
+  return full;
+}
+
 function predict(features) {
   if (!model) return { nx: 0.5, ny: 0.5 };
-  const f = (preferredModelType === 'iris') ? irisFeaturesFromFull(features) : features;
-  return predictWith(model, f);
+  return predictWith(model, modelFeatures(preferredModelType, features));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1453,12 +1482,12 @@ async function collectCalibRound(token, points, statusFor) {
 
 function looErrorsFor(data, W, H) {
   let lam = 1;
-  try { lam = trainModel(data, W, H).lambda; } catch (e) {}
+  try { lam = trainModel(data, W, H, IRIS_OPEN_DIM).lambda; } catch (e) {}
   return data.map((p, i) => {
     const train = data.filter((_, j) => j !== i);
     if (train.length < 3) return 0;
     try {
-      const space = fitSpace(train.map(q => q.features));
+      const space = fitSpace(train.map(q => q.features), IRIS_OPEN_DIM);
       const mdl = fitKernelModel(train, space, lam);
       const pr = predictWith(mdl, p.features);
       return Math.hypot((pr.nx - p.nx) * W, (pr.ny - p.ny) * H);
@@ -1490,6 +1519,14 @@ async function repeatBadPoints(token, data, points) {
 
 function irisFeaturesFromFull(full) {
   return full.slice(0, IRIS_DIM).concat([full[full.length - 1]]);
+}
+
+function irisOpenFeaturesFromFull(full) {
+  return full.slice(0, IRIS_OPEN_DIM).concat([full[full.length - 1]]);
+}
+
+function patchFeaturesFromFull(full) {
+  return full.slice(0, IRIS_DIM).concat(full.slice(IRIS_OPEN_DIM));
 }
 
 async function startCalibration() {
@@ -1537,10 +1574,13 @@ async function startCalibration() {
   const W = window.innerWidth, H = window.innerHeight;
   trainingData = data.slice();
   driftPoints = [];
-  modelIris = trainModel(trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny })), W, H);
-  modelFull = trainModel(trainingData, W, H);
-  preferredModelType = 'full';
-  model = modelFull;
+  const rows = (fn) => trainingData.map(p => ({ features: fn(p.features), nx: p.nx, ny: p.ny }));
+  modelIris = trainModel(rows(irisFeaturesFromFull), W, H, IRIS_DIM);
+  modelOpen = trainModel(rows(irisOpenFeaturesFromFull), W, H, IRIS_OPEN_DIM);
+  modelFull = trainModel(rows(patchFeaturesFromFull), W, H, IRIS_DIM);
+  modelFullOpen = trainModel(trainingData, W, H, IRIS_OPEN_DIM);
+  preferredModelType = 'fullOpen';
+  model = modelFullOpen;
   calibSize = { w: W, h: H, orient: orientation() };
   $('calib-count').textContent = 'Kalibrierung fertig';
   $('calib-status').textContent = 'Test startet…';
@@ -1562,7 +1602,8 @@ async function startTest() {
   if (token !== flowToken) return;
 
   const pts = TEST_POINTS;
-  const errsIris = [], errsFull = [];
+  const errs = {};
+  for (const t of MODEL_TYPES) errs[t] = [];
   for (let i = 0; i < pts.length; i++) {
     if (token !== flowToken) return;
     $('test-count').textContent = `Punkt ${i + 1} von ${pts.length}`;
@@ -1572,15 +1613,14 @@ async function startTest() {
 
     const samples = await collectSamples(token, { settle: 600, need: 30, timeout: 2500 });
     if (samples === null) return;
-    if (samples.length < 5) { errsIris.push(NaN); errsFull.push(NaN); continue; }
-    const predsIris = samples.map(f => predictWith(modelIris, irisFeaturesFromFull(f)));
-    const predsFull = samples.map(f => predictWith(modelFull, f));
-    const pxI = median(predsIris.map(p => p.nx * window.innerWidth));
-    const pyI = median(predsIris.map(p => p.ny * window.innerHeight));
-    const pxF = median(predsFull.map(p => p.nx * window.innerWidth));
-    const pyF = median(predsFull.map(p => p.ny * window.innerHeight));
-    errsIris.push(Math.hypot(pxI - pts[i].x * window.innerWidth, pyI - pts[i].y * window.innerHeight));
-    errsFull.push(Math.hypot(pxF - pts[i].x * window.innerWidth, pyF - pts[i].y * window.innerHeight));
+    if (samples.length < 5) { for (const t of MODEL_TYPES) errs[t].push(NaN); continue; }
+    for (const t of MODEL_TYPES) {
+      const mdl = modelForType(t);
+      const preds = samples.map(f => predictWith(mdl, modelFeatures(t, f)));
+      const px = median(preds.map(p => p.nx * window.innerWidth));
+      const py = median(preds.map(p => p.ny * window.innerHeight));
+      errs[t].push(Math.hypot(px - pts[i].x * window.innerWidth, py - pts[i].y * window.innerHeight));
+    }
     $('test-bar').style.width = ((i + 1) / pts.length * 100) + '%';
   }
   if (token !== flowToken) return;
@@ -1588,16 +1628,25 @@ async function startTest() {
   $('test-point').style.display = 'none';
   $('test-status').classList.add('hidden');
 
-  const validIris = errsIris.filter(e => isFinite(e));
-  const validFull = errsFull.filter(e => isFinite(e));
-  const meanIris = validIris.length ? validIris.reduce((a, b) => a + b, 0) / validIris.length : NaN;
-  const meanFull = validFull.length ? validFull.reduce((a, b) => a + b, 0) / validFull.length : NaN;
+  const means = {};
+  let validCount = 0;
+  for (const t of MODEL_TYPES) {
+    const valid = errs[t].filter(e => isFinite(e));
+    validCount = valid.length;
+    means[t] = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : NaN;
+  }
 
-  const better = (isFinite(meanFull) && (!isFinite(meanIris) || meanFull <= meanIris)) ? 'full' : 'iris';
+  // Pick the model with the lowest test error; on ties the simpler one stays.
+  let better = MODEL_TYPES[0];
+  for (const t of MODEL_TYPES) {
+    if (!isFinite(means[t])) continue;
+    if (!isFinite(means[better]) || means[t] < means[better] - 1e-9) better = t;
+  }
   preferredModelType = better;
-  model = better === 'full' ? modelFull : modelIris;
+  model = modelForType(better);
 
-  const meanPx = better === 'full' ? meanFull : meanIris;
+  const meanPx = means[better];
+  const meanIris = means.iris;
   const diag = Math.hypot(window.innerWidth, window.innerHeight);
   const ratio = isFinite(meanPx) ? meanPx / diag : 1;
   let quality = 'Keine Daten';
@@ -1608,13 +1657,13 @@ async function startTest() {
     else quality = 'Zu ungenau';
   }
   const recommendZone = !isFinite(meanPx) || ratio >= 0.12;
-  lastTest = { valid: validFull.length, total: pts.length, meanPx, meanIris, meanFull, ratio, quality, recommendZone, better };
+  lastTest = { valid: validCount, total: pts.length, meanPx, meanIris, means, ratio, quality, recommendZone, better };
 
   $('test-count').textContent = 'Testergebnis';
   $('res-big').textContent = isFinite(meanPx) ? Math.round(meanPx) + ' px' : 'Keine Daten';
-  const irisTxt = isFinite(meanIris) ? Math.round(meanIris) + ' px' : '–';
-  const fullTxt = isFinite(meanFull) ? Math.round(meanFull) + ' px' : '–';
-  $('res-sub').textContent = `Mit Augenausschnitten: ${fullTxt} · Nur Iris: ${irisTxt} · ${validFull.length} von ${pts.length} Punkten · ${quality}`;
+  let sub = isFinite(meanPx) ? `${MODEL_LABELS[better]}: ${Math.round(meanPx)} px` : 'Keine Daten';
+  if (better !== 'iris' && isFinite(meanIris)) sub += ` · Nur Iris: ${Math.round(meanIris)} px`;
+  $('res-sub').textContent = `${sub} · ${validCount} von ${pts.length} Punkten · ${quality}`;
   $('res-note').textContent = recommendZone
     ? 'Die Abweichung ist zu groß für freie Blickpunkte. Wechsle in den Zonenmodus (6 große Felder) oder kalibriere neu.'
     : 'Die Abweichung liegt im brauchbaren Bereich. Du kannst den Live-Modus starten.';
@@ -1848,10 +1897,12 @@ function startLive(mode) {
 function retrainModels() {
   const W = window.innerWidth, H = window.innerHeight;
   if (!trainingData.length) return;
-  const irisPts = trainingData.map(p => ({ features: irisFeaturesFromFull(p.features), nx: p.nx, ny: p.ny }));
-  modelIris = trainModel(irisPts, W, H);
-  modelFull = trainModel(trainingData, W, H);
-  model = preferredModelType === 'iris' ? modelIris : modelFull;
+  const rows = (fn) => trainingData.map(p => ({ features: fn(p.features), nx: p.nx, ny: p.ny }));
+  modelIris = trainModel(rows(irisFeaturesFromFull), W, H, IRIS_DIM);
+  modelOpen = trainModel(rows(irisOpenFeaturesFromFull), W, H, IRIS_OPEN_DIM);
+  modelFull = trainModel(rows(patchFeaturesFromFull), W, H, IRIS_DIM);
+  modelFullOpen = trainModel(trainingData, W, H, IRIS_OPEN_DIM);
+  model = modelForType(preferredModelType);
 }
 
 function addTrainingPoint(nx, ny) {
@@ -1975,7 +2026,7 @@ function updateDebug() {
     }
   }
   if (lastTest) {
-    lines.push(`TEST    ${lastTest.valid}/${lastTest.total} · ${isFinite(lastTest.meanPx) ? Math.round(lastTest.meanPx) + ' px' : '–'} · ${lastTest.quality}${lastTest.recommendZone ? ' · Zone empfohlen' : ''}`);
+    lines.push(`TEST    ${lastTest.valid}/${lastTest.total} · ${isFinite(lastTest.meanPx) ? Math.round(lastTest.meanPx) + ' px' : '–'} · ${MODEL_LABELS[lastTest.better] || lastTest.better} · ${lastTest.quality}${lastTest.recommendZone ? ' · Zone empfohlen' : ''}`);
   }
   lines.push('');
   lines.push('FEHLER  ' + (lastError || camError || modelError || 'keine'));
